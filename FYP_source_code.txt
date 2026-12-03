@@ -1,0 +1,2826 @@
+FYP LIDAR-GUIDED FLOOR CLEANING ROBOT - SOURCE CODE
+======================================================================
+
+Contents:
+  1. ESP32 firmware - src/main.cpp (wheels, mop relays, water pump, serial commands)
+  2. ESP32 firmware - include/water_pump.h (pump timing)
+  3. Raspberry Pi - lidar_explore_ros2.py (exploration, path planning, obstacle avoidance, cleaning lanes, return to start)
+  4. Raspberry Pi - lidar_avoid_ros2.py (robot body size, start-up push, ESP32 serial link)
+  5. Raspberry Pi - app_explore_controller.py (mobile app Start/Stop -> explorer)
+  6. Raspberry Pi - supervisor.py (boot: LiDAR, mapping, controller, Firebase bridge, map upload)
+  7. Raspberry Pi - start-robot.sh (one-command start)
+  8. Raspberry Pi - app_explore.json (run settings used by the app)
+  9. Raspberry Pi - scan_check.py (LiDAR / body-size check tool)
+
+Existing project files used but not listed here: exploration_core.py (LiDAR scan filter),
+robot_explore.py (ESP32 port settings), app_control.py and the Firebase bridge (bridge.py, ros_adapter.py,
+map_uploader.py), and the Flutter app (main.dart).
+
+
+======================================================================
+1. ESP32 firmware - src/main.cpp (wheels, mop relays, water pump, serial commands)
+======================================================================
+
+#include <Arduino.h>
+#include "water_pump.h"
+#include <esp_arduino_version.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ===== YOUR WHEEL DRIVER PINS =====
+const int RPWM1 = 25;  
+const int LPWM1 = 26;
+const int EN1   = 14;
+
+const int RPWM2 = 32;
+const int LPWM2 = 33;
+const int EN2   = 5;
+
+const int RELAY2 = 19;
+const int RELAY5 = 2;
+
+const char FIRMWARE_BUILD[] = "wheels_mop_water_r8";
+
+const int PWM_FREQ = 20000;
+const int PWM_BITS = 8;
+
+const float TRIM1 = 1.0f;
+const float TRIM2 = 1.0f;
+
+// Change the affected direction to -1 if a wheel runs backward.
+const int DIR1 = 1;
+const int DIR2 = 1;
+
+const uint32_t COMMAND_TIMEOUT_MS = 500;
+const uint32_t REVERSE_PAUSE_MS = 100;
+
+// ===== MOP RELAYS (ACTIVE LOW) =====
+const int RELAY_MOP1_PIN = 13;   // relay IN1 (motor mop)
+const int RELAY_MOP3_PIN = 4;    // relay IN3 (motor mop)
+
+// Relay board is HIGH-level trigger (same as the lamps on GPIO19/GPIO2, which are ON with HIGH):
+// ON = output HIGH, OFF = output LOW. If one channel works the other way, change RELAY_ACTIVE_HIGH.
+const bool RELAY_ACTIVE_HIGH = true;
+void relayWrite(int pin, bool on) {
+  digitalWrite(pin, (on == RELAY_ACTIVE_HIGH) ? HIGH : LOW);
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, (on == RELAY_ACTIVE_HIGH) ? HIGH : LOW);
+}
+
+// Pump runs without the water-level sensor (set true to require water at the sensor).
+const bool PUMP_NEEDS_WATER_SENSOR = false;
+
+const int RELAY_ON  = LOW;
+const int RELAY_OFF = HIGH;
+
+// Relay 4 (pump) uses active HIGH. The mop relays use the levels above.
+constexpr int PUMP_ON_LEVEL = HIGH;
+constexpr int PUMP_OFF_LEVEL = LOW;
+
+// Minimum rest time before a relay is energised again after switching off.
+const uint32_t MOP_MIN_OFF_MS = 1000;
+
+// ===== PWM: ESP32 ARDUINO CORE 2.x AND 3.x =====
+bool pwmInit(int pin, int channel) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  return ledcAttach(pin, PWM_FREQ, PWM_BITS);
+#else
+  if (ledcSetup(channel, PWM_FREQ, PWM_BITS) == 0) {
+    return false;
+  }
+  ledcAttachPin(pin, channel);
+  return true;
+#endif
+}
+
+void pwmWrite(int pin, int channel, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(pin, duty);
+#else
+  ledcWrite(channel, duty);
+#endif
+}
+
+// ===== WHEEL MOTOR =====
+struct Motor {
+  int rpwm, lpwm, en;
+  int channelR, channelL;
+  float trim;
+  int direction;
+  int output;
+  int lastDirection;
+  uint32_t stoppedAt;
+
+  bool begin() {
+    pinMode(en, OUTPUT);
+    digitalWrite(en, LOW);
+
+    bool r = pwmInit(rpwm, channelR);
+    bool l = pwmInit(lpwm, channelL);
+
+    if (r) pwmWrite(rpwm, channelR, 0);
+    if (l) pwmWrite(lpwm, channelL, 0);
+
+    return r && l;
+  }
+
+  void stop() {
+    digitalWrite(en, LOW);
+    pwmWrite(rpwm, channelR, 0);
+    pwmWrite(lpwm, channelL, 0);
+
+    if (output != 0) {
+      stoppedAt = millis();
+    }
+    output = 0;
+  }
+
+  void update(int requested, uint32_t now) {
+    int duty = static_cast<int>(
+      requested * trim * direction
+    );
+
+    if (duty > 255) duty = 255;
+    if (duty < -255) duty = -255;
+
+    if (duty == 0) {
+      stop();
+      return;
+    }
+
+    int sign = duty > 0 ? 1 : -1;
+
+    // Non-blocking pause before reversing.
+    if (lastDirection != 0 && sign != lastDirection) {
+      if (output != 0) {
+        stop();
+        return;
+      }
+
+      if (static_cast<uint32_t>(now - stoppedAt)
+          < REVERSE_PAUSE_MS) {
+        return;
+      }
+    }
+
+    if (output == duty) return;
+
+    if (duty > 0) {
+      pwmWrite(lpwm, channelL, 0);
+      pwmWrite(rpwm, channelR, duty);
+    } else {
+      pwmWrite(rpwm, channelR, 0);
+      pwmWrite(lpwm, channelL, -duty);
+    }
+
+    digitalWrite(en, HIGH);
+    output = duty;
+    lastDirection = sign;
+  }
+};
+
+Motor wheelL = {
+  RPWM1, LPWM1, EN1, 0, 1,
+  TRIM1, DIR1, 0, 0, 0
+};
+
+Motor wheelR = {
+  RPWM2, LPWM2, EN2, 2, 3,
+  TRIM2, DIR2, 0, 0, 0
+};
+
+// ===== MOP RELAY =====
+struct Relay {
+  int pin;
+  bool requested;   // what the last MOP command asked for
+  bool on;          // what the pin is actually driving
+  bool everOn;
+  uint32_t offAt;
+
+  void begin() {
+    relayWrite(pin, false);
+    requested = false;
+    on = false;
+    everOn = false;
+    offAt = 0;
+  }
+
+  void off() {
+    relayWrite(pin, false);
+    if (on) {
+      offAt = millis();
+    }
+    on = false;
+  }
+
+  // Relay runs only while it is requested AND the robot is under
+  // active command (allowed).
+  void update(uint32_t now, bool allowed) {
+    if (!requested || !allowed) {
+      if (on) off();
+      return;
+    }
+
+    if (on) return;
+
+    if (everOn &&
+        static_cast<uint32_t>(now - offAt) < MOP_MIN_OFF_MS) {
+      return;
+    }
+
+    relayWrite(pin, true);
+    on = true;
+    everOn = true;
+  }
+};
+
+Relay relayMop1 = { RELAY_MOP1_PIN, false, false, false, 0 };
+Relay relayMop3 = { RELAY_MOP3_PIN, false, false, false, 0 };
+
+// Cancel any mop request and switch both relays off immediately.
+void mopStop() {
+  relayMop1.requested = false;
+  relayMop3.requested = false;
+  relayMop1.off();
+  relayMop3.off();
+}
+
+bool pwmReady = false;
+bool commandActive = false;
+bool pumpRequested = false;
+WaterPump waterPump;
+
+// Manual pump test: "PUMP 1" runs the pump with the wheels stopped, at most PUMP_TEST_MAX_MS.
+const uint32_t PUMP_TEST_MAX_MS = 5000;
+bool pumpManual = false;
+uint32_t pumpManualAt = 0;
+
+void stopPump() {
+  pumpManual = false;
+  pumpRequested = false;
+  waterPump.stop(millis());
+  relayWrite(PUMP_PIN, false);
+}
+
+int targetL = 0;
+int targetR = 0;
+
+uint32_t lastCommandAt = 0;
+
+char rxLine[64];
+size_t rxLength = 0;
+bool discardLine = false;
+
+// ===== STOP =====
+// Wheels (and pump) only: a "0 0 0 0" pause keeps the mop running.
+void stopWheels() {
+  stopPump();
+  targetL = 0;
+  targetR = 0;
+  commandActive = false;
+  if (pwmReady) {
+    wheelL.stop();
+    wheelR.stop();
+  }
+  digitalWrite(EN1, LOW);
+  digitalWrite(EN2, LOW);
+}
+
+// Everything: STOP, errors, start-up.
+void stopAll() {
+  stopPump();
+  targetL = 0;
+  targetR = 0;
+  commandActive = false;
+
+  if (pwmReady) {
+    wheelL.stop();
+    wheelR.stop();
+  }
+
+  digitalWrite(EN1, LOW);
+  digitalWrite(EN2, LOW);
+
+  mopStop();
+}
+
+// ===== SERIAL PARSER =====
+// Compatible with Python commands:
+// left_speed right_speed pump_permission 0
+// The original MOP command still controls the two mop channels.
+bool parseValues(const char *text, int values[4]) {
+  const char *p = text;
+
+  for (int i = 0; i < 4; ++i) {
+    while (isspace(static_cast<unsigned char>(*p))) {
+      ++p;
+    }
+
+    const char *start = p;
+
+    if (*p == '+' || *p == '-') {
+      ++p;
+    }
+
+    const char *digits = p;
+
+    while (isdigit(static_cast<unsigned char>(*p))) {
+      ++p;
+    }
+
+    if (p == digits || p - digits > 3) {
+      return false;
+    }
+
+    if (*p && !isspace(static_cast<unsigned char>(*p))) {
+      return false;
+    }
+
+    long value = strtol(start, nullptr, 10);
+
+    if (value < -255 || value > 255) {
+      return false;
+    }
+
+    values[i] = static_cast<int>(value);
+  }
+
+  while (isspace(static_cast<unsigned char>(*p))) {
+    ++p;
+  }
+
+  return *p == '\0';
+}
+
+void handleLine(char *line) {
+  while (isspace(static_cast<unsigned char>(*line))) {
+    ++line;
+  }
+
+  size_t n = strlen(line);
+
+  while (n &&
+         isspace(static_cast<unsigned char>(line[n - 1]))) {
+    line[--n] = '\0';
+  }
+
+  if (!n) return;
+
+  if (strcmp(line, "STOP") == 0) {
+    stopAll();
+    Serial.println("OK STOP");
+    return;
+  }
+
+  if (strcmp(line, "PING") == 0) {
+    stopAll();
+    Serial.println(
+      pwmReady
+        ? "PONG robot_wheels_v1"
+        : "ERR PWM_INIT"
+    );
+    return;
+  }
+
+  if (strcmp(line, "STATUS") == 0) {
+    Serial.printf(
+      "STATUS target=%d,%d pwm=%d,%d ready=%d build=%s\n",
+      targetL, targetR,
+      wheelL.output, wheelR.output,
+      pwmReady, FIRMWARE_BUILD
+    );
+    return;
+  }
+
+  if (strcmp(line, "MOP?") == 0) {
+    Serial.printf(
+      "MOP req=%d,%d on=%d,%d pump=%d\n",
+      relayMop1.requested, relayMop3.requested,
+      relayMop1.on, relayMop3.on, waterPump.running
+    );
+    return;
+  }
+
+  if (strcmp(line, "SENSE") == 0) {
+    Serial.printf("SENSE raw=%d water=%d ready=%d fullmark=1 pump=%d pump_ready=1 interface_ready=1\n",
+                  waterPump.raw, waterPump.ready ? static_cast<int>(waterPump.water) : -1,
+                  waterPump.ready, waterPump.running);
+    return;
+  }
+
+  // PUMP <0|1>: pump test without driving (switches itself off after 5 s).
+  if (strncmp(line, "PUMP ", 5) == 0) {
+    int a = -1;
+    char extra;
+    if (sscanf(line + 5, "%d %c", &a, &extra) != 1 || (a != 0 && a != 1)) {
+      Serial.println("ERR EXPECT_PUMP_0_OR_1");
+      return;
+    }
+    if (a == 1) {
+      pumpManual = true;
+      pumpManualAt = millis();
+    } else {
+      pumpManual = false;
+    }
+    Serial.printf("OK PUMP %d\n", a);
+    return;
+  }
+
+  // MOP <relay1> <relay3>   (0 = off, 1 = on), e.g. "MOP 1 1".
+  // The relays only run while wheel commands are active, and any
+  // stop/timeout/bad line cancels the request.
+  if (strncmp(line, "MOP ", 4) == 0) {
+    int a = -1, b = -1;
+    char extra;
+
+    if (sscanf(line + 4, "%d %d %c", &a, &b, &extra) != 2 ||
+        (a != 0 && a != 1) || (b != 0 && b != 1)) {
+      stopAll();
+      Serial.println("ERR EXPECT_MOP_0_OR_1_0_OR_1");
+      return;
+    }
+
+    if (!pwmReady) {
+      mopStop();
+      Serial.println("ERR PWM_INIT");
+      return;
+    }
+
+    relayMop1.requested = (a == 1);
+    relayMop3.requested = (b == 1);
+
+    Serial.printf("OK MOP %d %d\n", a, b);
+    return;
+  }
+
+  int values[4];
+
+  if (!parseValues(line, values)) {
+    stopAll();
+    Serial.println("ERR EXPECT_4_INTS_-255_TO_255");
+    return;
+  }
+
+  if ((values[2] != 0 && values[2] != 1) || values[3] != 0) {
+    stopAll();
+    Serial.println("ERR EXPECT_PUMP_0_OR_1_AND_LAST_FIELD_ZERO");
+    return;
+  }
+
+  if (!pwmReady) {
+    stopAll();
+    Serial.println("ERR PWM_INIT");
+    return;
+  }
+
+  targetL = values[0];
+  targetR = values[1];
+  pumpRequested = values[2] == 1 && targetL > 0 && targetR > 0;   // only while driving forward
+  if (!pumpRequested) stopPump();
+
+  lastCommandAt = millis();
+  commandActive = (targetL != 0 || targetR != 0);
+
+  if (!commandActive) {
+    stopWheels();
+  }
+
+  Serial.printf(
+    "OK %d %d %d 0\n",
+    values[0], values[1], values[2]
+  );
+}
+
+void readSerial() {
+  for (int budget = 0;
+       budget < 64 && Serial.available();
+       ++budget) {
+
+    char c = static_cast<char>(Serial.read());
+
+    if (c == '\n') {
+      if (!discardLine) {
+        rxLine[rxLength] = '\0';
+        handleLine(rxLine);
+      }
+
+      rxLength = 0;
+      discardLine = false;
+
+    } else if (!discardLine) {
+      unsigned char u = static_cast<unsigned char>(c);
+
+      if ((u < 32 && c != '\t' && c != '\r') ||
+          u > 126 ||
+          rxLength >= sizeof(rxLine) - 1) {
+
+        stopAll();
+        discardLine = true;
+        rxLength = 0;
+
+        Serial.println("ERR BAD_OR_LONG_LINE");
+      } else {
+        rxLine[rxLength++] = c;
+      }
+    }
+  }
+}
+
+// ===== COMMUNICATION TIMEOUT: removed =====
+// The wheels keep the last command until the Pi sends a new one or STOP.
+
+// ===== STARTUP =====
+void setup() {
+  // Relays first: drive them to the OFF level as early as possible.
+  relayWrite(PUMP_PIN, false);
+  pinMode(WATER_PIN, INPUT_PULLDOWN);
+  relayMop1.begin();
+  relayMop3.begin();
+
+  pinMode(EN1, OUTPUT);
+  digitalWrite(EN1, LOW);
+
+  pinMode(EN2, OUTPUT);
+  digitalWrite(EN2, LOW);
+
+  pinMode(RELAY2 , OUTPUT);
+  digitalWrite(RELAY2, HIGH);
+
+  pinMode(RELAY5, OUTPUT);
+  digitalWrite( RELAY5, HIGH);
+
+
+
+
+
+  Serial.begin(115200);
+
+  bool leftOK = wheelL.begin();
+  bool rightOK = wheelR.begin();
+
+  pwmReady = leftOK && rightOK;
+  stopAll();
+
+  Serial.printf("INFO build=%s\n", FIRMWARE_BUILD);
+
+  Serial.println(
+    pwmReady
+      ? "READY robot_wheels_v1"
+      : "ERR PWM_INIT"
+  );
+}
+
+// ===== MAIN LOOP =====
+void loop() {
+ 
+  readSerial();
+
+  if (pwmReady && commandActive) {
+    uint32_t now = millis();
+    wheelL.update(targetL, now);
+    wheelR.update(targetR, now);
+  }
+
+  uint32_t mopNow = millis();
+  const bool pumpAllowed = pumpRequested && pwmReady && commandActive &&
+                           wheelL.output > 0 && wheelR.output > 0 &&
+                           static_cast<uint32_t>(mopNow - lastCommandAt) < COMMAND_TIMEOUT_MS;
+  const int waterReading = PUMP_NEEDS_WATER_SENSOR ? digitalRead(WATER_PIN) : WATER_PRESENT_LEVEL;
+  waterPump.tick(mopNow, waterReading, pumpAllowed);
+  if (pumpManual && static_cast<uint32_t>(mopNow - pumpManualAt) >= PUMP_TEST_MAX_MS) {
+    pumpManual = false;
+  }
+  relayWrite(PUMP_PIN, waterPump.running || pumpManual);
+  // Mop runs while requested by "MOP 1 1" (also during short stops); STOP turns it off.
+  relayMop1.update(mopNow, true);
+  relayMop3.update(mopNow, true);
+
+  delay(1);
+
+}
+
+
+======================================================================
+2. ESP32 firmware - include/water_pump.h (pump timing)
+======================================================================
+
+#pragma once
+#include <stdint.h>
+
+// GPIO27 receives the level-converted signal from the full-mark sensor.
+constexpr int WATER_PIN = 27;
+constexpr int PUMP_PIN = 18;
+constexpr int WATER_PRESENT_LEVEL = 1;
+constexpr uint32_t WATER_STABLE_MS = 600;
+constexpr uint32_t PUMP_ON_MS = 200;     // spray length
+constexpr uint32_t PUMP_OFF_MS = 60000;  // wait before the next spray
+
+struct WaterPump {
+  bool candidate = false;
+  bool water = false;
+  bool ready = false;
+  bool running = false;
+  bool coolingDown = false;
+  bool initialized = false;
+  uint32_t candidateAt = 0;
+  uint32_t phaseAt = 0;
+  int raw = -1;
+
+  void stop(uint32_t now) {
+    if (running) {
+      running = false;
+      coolingDown = true;
+      phaseAt = now;
+    }
+  }
+
+  void tick(uint32_t now, int reading, bool permitted) {
+    raw = reading;
+    bool present = reading == WATER_PRESENT_LEVEL;
+    if (!initialized || present != candidate) {
+      candidate = present;
+      candidateAt = now;
+      initialized = true;
+      ready = false;
+    }
+    if (static_cast<uint32_t>(now - candidateAt) >= WATER_STABLE_MS) {
+      water = candidate;
+      ready = true;
+    }
+    // Full-mark mounting: only pump while water is actually at that mark.
+    // Below-full cannot be interpreted as empty. Raw loss blocks immediately.
+    if (coolingDown && static_cast<uint32_t>(now - phaseAt) >= PUMP_OFF_MS) {
+      coolingDown = false;
+    }
+    if (!permitted || !ready || !water || !present) {
+      stop(now);
+      return;
+    }
+    if (running && static_cast<uint32_t>(now - phaseAt) >= PUMP_ON_MS) {
+      stop(now);
+    } else if (!running && !coolingDown) {
+      running = true;
+      phaseAt = now;
+    }
+  }
+};
+
+
+======================================================================
+3. Raspberry Pi - lidar_explore_ros2.py (exploration, path planning, obstacle avoidance, cleaning lanes, return to start)
+======================================================================
+
+#!/usr/bin/env python3
+"""Explore unmapped space and avoid obstacles (claude_explore_r8). Default is preview.
+
+Frontier exploration, like a mapping robot in a closed arena:
+  1. read the live SLAM map (/map) and where the robot is on it (TF map -> laser)
+  2. find frontiers: reachable free floor that touches unknown space
+  3. drive to the best one (close, ahead of the robot, not visited before)
+  4. repeat until no reachable frontier is left
+  5. then cover the floor: drive lane by lane over free floor the body has not
+     passed over yet (like a cleaning pass), and stop with DONE and the coverage %
+
+Safety on every scan, using the Pi's own filter (exploration_core.scan_view):
+  * something within --stop-cm ahead of the LiDAR -> stop and plan again around it
+  * a turn starts only if the space the body sweeps in the next 20 degrees is empty
+  * no wheel movement measured while driving -> give up that goal
+
+Turns: --turn-style pivot (spin on the spot, needs both wheels to reverse) or
+arc (forward only: one wheel drives, the other stops; default while reverse is broken).
+
+  python3 lidar_explore_ros2.py                                  preview, wheels off
+  python3 lidar_explore_ros2.py --drive --speed 65 --kick 80     explore
+Needs lidar_avoid_ros2.py in the same folder, and the usual LiDAR + RF2O + SLAM running.
+"""
+import argparse
+from collections import deque
+from contextlib import ExitStack
+import math
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+
+from lidar_avoid_ros2 import (AXLE_X, BODY_BACK, BODY_FRONT, BODY_HALF, SWEEP_MARGIN_M, WHEEL_Y, Kick,
+                              safe_stop, set_scan_filter_body, write_and_ack)
+
+BUILD = 'claude_explore_r15'
+
+# Measured body, metres from the LiDAR centre (same as exploration_core).
+FRONT, BACK, HALF_WIDTH = BODY_FRONT, BODY_BACK, BODY_HALF   # measured body, see lidar_avoid_ros2.py
+LASER_BACKWARD = True           # RF2O/SLAM track the laser frame, whose x axis points backward
+
+# Planning
+PLAN_RES_M = .10
+PLAN_INFLATE_M = .34            # paths prefer to keep the axle this far from walls (36.5 cm body)
+HARD_CLEAR_M = .27              # closer than this to a wall is never planned through
+NARROW_COST = 4.               # floor between the two limits costs this many times more
+START_RELAX_M = .45             # near the robot, walls do not block the way out
+FOOT_MARGIN_M = .06
+OCC_THRESH = 50
+MIN_FRONTIER_CELLS = 3
+FRONTIER_IGNORE_M = .50
+PLAN_PERIOD_S = 1.5
+VISIT_CELL_M = .30
+VISIT_W = .06
+VISIT_CAP = 25
+HEADING_W = .6
+KEEP_GOAL_BONUS_M = 1.0
+BLACKLIST_RADIUS_M = .50
+MIN_REACH_CELLS = 12
+LIVE_RANGE_M = 2.5
+
+# Covering the floor after exploring
+COVER_CELL_M = .10              # floor is tracked in 10 cm squares
+COVER_MIN_DIST_M = .50          # next target at least this far along the path (fewer stops)
+COVER_MAX_DIST_M = 2.0
+COVER_HEADING_W = 1.2           # prefer targets straight ahead: this makes lanes
+COVER_DONE_FRACTION = .95       # stop when this share of the reachable floor is covered
+COVER_REACHED_M = .25
+COVER_SETTLE_S = .3
+COVER_TARGET_CLEAR_M = .40      # aim only at floor this far from walls (the strip next to
+                                # walls is covered when driving past it)
+LANE_DEBUG = None               # tests: a dict here receives the lane layout
+ARC_COVER_CLEAR_M = .55        # leftover pass, one-wheel turns: aim further from walls
+LANE_SPACING_M = 2 * .1675      # a 180 deg one-wheel turn moves the robot exactly one wheel track sideways
+LANE_SIDE_CLEAR_M = .27         # lane centre at least this far from side walls
+LANE_MIN_CELLS = 3              # ignore lane pieces shorter than this (x 10 cm)
+LANE_START_NEAR_M = .40         # this close to a lane end -> drive to the far end
+COVER_SKIP_RADIUS_M = .30       # a blocked cover target skips only this much floor
+COVER_STALL_S = 60.             # no coverage progress for this long -> finish
+
+# Driving
+LOOKAHEAD_M = .35
+TURN_START_DEG = 60             # turn first when the path is this far to the side
+TURN_STOP_DEG = 20
+STEER_GAIN = 60.                # power per radian of heading error
+STEER_LIMIT = .60               # outer wheel runs at most this much faster than --speed
+GOAL_REACHED_M = .30
+SETTLE_S = 1.5                  # stand still at a goal so the map catches up
+OBSTACLE_RETRIES = 3            # obstacle stops before a goal is given up
+BLOCK_PAUSE_S = 1.0             # stand still after a block so the map and plan catch up
+CURVE_CLEAR_M = .20             # extra room ahead needed to curve forward instead of turning
+
+# Limits
+SPIN_MAX_CONT_S = 8.
+SPIN_BUDGET_S = 14.
+SPIN_WINDOW_S = 30.
+STALL_S = 5.
+STALL_MOVE_M = .06
+MAX_STALLS = 3
+MAX_SESSION_S = 900.
+MIN_RUN_BEFORE_DONE_S = 12.
+MIN_KNOWN_M2 = 2.
+DONE_AFTER_EMPTY_PLANS = 3
+POSE_MAX_AGE_S = 1.0            # RF2O odom->laser must be this fresh
+MAP_CORR_MAX_AGE_S = 30.        # SLAM map->odom correction may be this old (it changes slowly)
+DATA_FAULT_S = 15.
+
+SQ2 = math.sqrt(2.)
+NEIGH = [(1, 0, 1.), (-1, 0, 1.), (0, 1, 1.), (0, -1, 1.),
+         (1, 1, SQ2), (1, -1, SQ2), (-1, 1, SQ2), (-1, -1, SQ2)]
+ACTIVE = ('PLANNING', 'FOLLOW', 'TURN', 'SETTLE', 'BACKUP', 'ESCAPE')
+ESCAPE_CLEAR_M = .20            # escape turn ends when this much more than --stop-cm is free ahead
+ESCAPE_MAX_S = 8.               # longest escape turn
+HOME_REACHED_M = .30            # back at the start point when this close
+BUMP_RADIUS_M = .35             # floor this close to a spot where the robot got blocked...
+BUMP_COST = 15.                 # ...costs this many times more to plan through
+BUMP_MEMORY = 12                # remember this many blocked spots
+HOME_GIVE_UP = 6                # blocked this many times on the way back -> stop where it is
+FLIP_HOLD_S = 6.                # after turning the long way round, keep that direction this long
+# straight motion (default): drive straight legs with equal power, stop and turn at each corner
+LEG_TOLERANCE_M = .12           # a leg may skip path points that are this close to the straight line
+LEG_MAX_M = 2.5                 # longest straight leg before looking again
+STRAIGHT_TURN_DEG = 15          # stop and turn when the leg is this far off the nose
+STRAIGHT_ALIGN_DEG = 6          # turn until the leg is this close to straight ahead
+
+
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+SWEEP_LOOK_DEG = 25
+ARC_LOOK_DEG = 45               # one-wheel turns look further ahead: stop early enough to turn back
+
+
+def steer(speed, corr):
+    """Steer by speeding up the outer wheel only, so neither wheel drops below speed
+    (the robot's wheels stall below their starting power). corr > 0 turns left."""
+    boost = min(abs(corr), 200 - speed)
+    return (speed, round(speed + boost)) if corr > 0 else (round(speed + boost), speed)
+
+
+def motion_clear(points, left, right, look_deg=None):
+    """True if the body can follow wheel command (left, right) for the next look_deg
+    of rotation without touching a scan point. Covers curves, one-wheel arcs and
+    spins on the spot. Straight motion is left to the front-distance check."""
+    if left == right:
+        return True
+    if look_deg is None:
+        look_deg = ARC_LOOK_DEG if min(left, right) == 0 else SWEEP_LOOK_DEG
+    side = 1 if right > left else -1
+    cy = WHEEL_Y * (left + right) / (right - left)      # rotation centre, robot axes
+    cx = AXLE_X
+    lo_x, hi_x = -BACK - SWEEP_MARGIN_M, FRONT + SWEEP_MARGIN_M
+    half = HALF_WIDTH + SWEEP_MARGIN_M
+    reach = math.hypot(FRONT - AXLE_X, HALF_WIDTH) + abs(cy) + .3
+    near = [(x - cx, y - cy) for x, y in points if math.hypot(x - cx, y - cy) < reach]
+    for step in range(1, look_deg // 5 + 1):
+        a = -math.radians(5 * step) * side
+        c, s = math.cos(a), math.sin(a)
+        for dx, dy in near:
+            x, y = c * dx - s * dy + cx, s * dx + c * dy + cy
+            if lo_x <= x <= hi_x and -half <= y <= half:
+                return False
+    return True
+
+
+def clear_angle(points, cmd, max_deg=180):
+    """How far (degrees, 15 deg steps) the body can turn with cmd before touching a scan point."""
+    best = 0
+    for deg in range(15, max_deg + 1, 15):
+        if not motion_clear(points, *cmd, look_deg=deg):
+            break
+        best = deg
+    return best
+
+
+def side_room(points, side):
+    """Distance to the nearest scan point ahead on one side (side +1 = left, -1 = right)."""
+    d = [math.hypot(x - AXLE_X, y) for x, y in points if y * side > 0 and x > AXLE_X - .10]
+    return min(d) if d else math.inf
+
+
+# =====================================================================
+# Map grid and frontier planner (numpy + scipy: fast enough for the Pi)
+# =====================================================================
+class Grid:
+    """Occupancy grid: -1 unknown, 0..100 occupancy, row = y, column = x."""
+
+    def __init__(self, w, h, res, ox, oy, data):
+        self.w, self.h, self.res, self.ox, self.oy = w, h, res, ox, oy
+        self.arr = np.asarray(data, dtype=np.int16).reshape(h, w)
+        self.known = int(np.count_nonzero(self.arr >= 0))
+
+    def cell(self, x, y):
+        return int(math.floor((x - self.ox) / self.res)), int(math.floor((y - self.oy) / self.res))
+
+    def world(self, ix, iy):
+        return self.ox + (ix + .5) * self.res, self.oy + (iy + .5) * self.res
+
+    def known_m2(self):
+        return self.known * self.res * self.res
+
+
+def disk(radius_cells):
+    r = int(math.ceil(radius_cells))
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    return xx * xx + yy * yy <= radius_cells * radius_cells
+
+
+def lane_plan(grid, val, ok, clearance, dist, pred, reach_mask, start, w, h, res,
+              axle, covered, blacklist, end_room, cell, world):
+    """Cleaning lanes: straight rows LANE_SPACING_M apart along the longer side of the floor.
+    Next target = the far end of the nearest unfinished lane piece (or its near end first)."""
+    from scipy import ndimage
+    ax, ay = axle
+    floor = reach_mask & ok & (clearance >= LANE_SIDE_CLEAR_M)
+    if not floor.any():
+        return {'kind': 'NONE', 'covered': 1.}
+    fy_, fx_ = np.nonzero(floor)
+    along_x = (fx_.max() - fx_.min()) >= (fy_.max() - fy_.min())
+    blocked = (val != 0)
+    band = int(math.ceil(HALF_WIDTH / res))
+    # body-wide band around each lane: anything in it blocks the lane end
+    blocked = ndimage.binary_dilation(blocked, structure=np.ones((2 * band + 1, 1) if along_x else (1, 2 * band + 1), bool))
+    if not along_x:                       # work on rows: transpose so lanes run along axis 1
+        floor_t, blocked_t = floor.T, blocked.T
+    else:
+        floor_t, blocked_t = floor, blocked
+    n_rows, n_cols = floor_t.shape
+    room = int(math.ceil(end_room / res))
+    cov = np.zeros((h, w), bool)
+    for kx, ky in covered:
+        cix, ciy = cell((kx + .5) * COVER_CELL_M, (ky + .5) * COVER_CELL_M)
+        if 0 <= cix < w and 0 <= ciy < h:
+            cov[ciy, cix] = True
+    cov_t = cov.T if not along_x else cov
+    lo = fy_.min() if along_x else fx_.min()
+    hi = fy_.max() if along_x else fx_.max()
+    spacing = LANE_SPACING_M / res
+    pieces, total, done_cells = [], 0, 0
+    k = 0
+    while lo + k * spacing <= hi:
+        r = int(round(lo + k * spacing))
+        k += 1
+        if not 0 <= r < n_rows:
+            continue
+        row_ok = floor_t[r].copy()
+        # keep room ahead for the stop distance + turn at both ends of the lane
+        b = blocked_t[r]
+        idx = np.arange(n_cols)
+        prev_b = np.maximum.accumulate(np.where(b, idx, -10 ** 6))
+        next_b = np.minimum.accumulate(np.where(b, idx, 10 ** 6)[::-1])[::-1]
+        row_ok &= (idx - prev_b >= room) & (next_b - idx >= room)
+        lab, n = ndimage.label(row_ok)
+        for i in range(1, n + 1):
+            cols = np.nonzero(lab == i)[0]
+            if len(cols) < LANE_MIN_CELLS:
+                continue
+            total += len(cols)
+            todo = cols[~cov_t[r, cols]]
+            done_cells += len(cols) - len(todo)
+            if len(todo) < LANE_MIN_CELLS:
+                continue
+            sub, m = ndimage.label(np.isin(cols, todo))
+            for j in range(1, m + 1):
+                run = cols[sub == j]
+                if len(run) >= LANE_MIN_CELLS:
+                    pieces.append((r, int(run[0]), int(run[-1])))
+    covered_share = done_cells / total if total else 1.
+    if LANE_DEBUG is not None:
+        LANE_DEBUG.update(pieces=list(pieces), along_x=bool(along_x), total=total, floor=floor, blocked=blocked)
+    if not pieces:
+        return {'kind': 'NONE', 'covered': covered_share}
+
+    def to_cell(r, c):                     # back to (ix, iy) on the plan grid
+        return (c, r) if along_x else (r, c)
+
+    best = None
+    for r, c0, c1 in pieces:
+        for near, far in ((c0, c1), (c1, c0)):
+            nix, niy = to_cell(r, near)
+            d = dist[niy, nix]
+            if not np.isfinite(d):
+                continue
+            nx_, ny_ = world(nix, niy)
+            if any(math.hypot(nx_ - bx, ny_ - by) < COVER_SKIP_RADIUS_M for bx, by in blacklist):
+                continue
+            if best is None or d < best[0]:
+                best = (d, (r, near, far))
+    if best is None:
+        return {'kind': 'NONE', 'covered': covered_share}
+    d, (r, near, far) = best
+    gix, giy = to_cell(r, far if d < LANE_START_NEAR_M else near)
+    if not np.isfinite(dist[giy, gix]):
+        gix, giy = to_cell(r, near)
+    path, node = [], giy * w + gix
+    while node >= 0:
+        path.append(world(node % w, node // w))
+        if node == start:
+            break
+        node = int(pred[node])
+    path.reverse()
+    return {'kind': 'PATH', 'goal': world(gix, giy), 'path': path, 'cost': float(d),
+            'frontiers': len(pieces), 'covered': covered_share}
+
+
+def compute_plan(grid, axle, heading, visits, blacklist, live, prefer, mode='explore', covered=(),
+                 cover_clear=COVER_TARGET_CLEAR_M, lane_room=.70, bumps=()):
+    """Best reachable frontier and an axle path to it.
+    Returns kind = PATH, NONE (nothing left), BOXED (cannot move) or NOMAP."""
+    from scipy import ndimage
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    f = max(1, int(round(PLAN_RES_M / grid.res)))
+    res = grid.res * f
+    h, w = -(-grid.h // f), -(-grid.w // f)
+    padded = np.full((h * f, w * f), -1, np.int16)
+    padded[:grid.h, :grid.w] = grid.arr
+    blocks = padded.reshape(h, f, w, f)
+    occ = (blocks >= OCC_THRESH).any(axis=(1, 3))
+    unk = (blocks < 0).any(axis=(1, 3))
+    val = np.where(occ, 100, np.where(unk, -1, 0)).astype(np.int16)
+
+    def cell(x, y):
+        return int(math.floor((x - grid.ox) / res)), int(math.floor((y - grid.oy) / res))
+
+    def world(ix, iy):
+        return grid.ox + (ix + .5) * res, grid.oy + (iy + .5) * res
+
+    ax, ay = axle
+    sx, sy = cell(ax, ay)
+    if not (0 <= sx < w and 0 <= sy < h):
+        return {'kind': 'NOMAP'}
+
+    # The robot's own footprint is floor, whatever the map says about the chassis.
+    c, s = math.cos(heading), math.sin(heading)
+    lx, ly = ax - AXLE_X * c, ay - AXLE_X * s
+    reach = int(math.ceil(.8 / res))
+    y0, y1, x0, x1 = max(0, sy - reach), min(h, sy + reach + 1), max(0, sx - reach), min(w, sx + reach + 1)
+    iy, ix = np.mgrid[y0:y1, x0:x1]
+    dx = grid.ox + (ix + .5) * res - lx
+    dy = grid.oy + (iy + .5) * res - ly
+    fx, fy = c * dx + s * dy, -s * dx + c * dy
+    foot = (fx > -BACK - FOOT_MARGIN_M) & (fx < FRONT + FOOT_MARGIN_M) & (np.abs(fy) < HALF_WIDTH + FOOT_MARGIN_M)
+    val[y0:y1, x0:x1][foot] = 0
+
+    # Floor the body has already driven over is floor: this removes marks the robot
+    # left in the map itself (its own wheels seen while turning, noise).
+    for kx, ky in covered:
+        cix, ciy = cell((kx + .5) * COVER_CELL_M, (ky + .5) * COVER_CELL_M)
+        if 0 <= cix < w and 0 <= ciy < h and val[ciy, cix] != 0:
+            val[ciy, cix] = 0
+
+    # What the LiDAR sees now counts as a wall, even before the map has it.
+    if live:
+        pts = np.asarray(live, float)
+        lix = np.floor((pts[:, 0] - grid.ox) / res).astype(int)
+        liy = np.floor((pts[:, 1] - grid.oy) / res).astype(int)
+        inside = (lix >= 0) & (liy >= 0) & (lix < w) & (liy < h)
+        val[liy[inside], lix[inside]] = 100
+
+    clearance = ndimage.distance_transform_edt(val < OCC_THRESH) * res
+    ok = (val == 0) & (clearance >= HARD_CLEAR_M)
+    yy, xx = np.mgrid[0:h, 0:w]
+    near_start = (xx - sx) ** 2 + (yy - sy) ** 2 <= (START_RELAX_M / res) ** 2
+    ok |= near_start & (val == 0)
+    ok[sy, sx] = True
+
+    pen = np.zeros((h, w))
+    for (kx, ky), cnt in visits.items():
+        bx0 = int((kx * VISIT_CELL_M - grid.ox) / res)
+        bx1 = int(((kx + 1) * VISIT_CELL_M - grid.ox) / res)
+        by0 = int((ky * VISIT_CELL_M - grid.oy) / res)
+        by1 = int(((ky + 1) * VISIT_CELL_M - grid.oy) / res)
+        pen[max(0, by0):max(0, min(h, by1 + 1)), max(0, bx0):max(0, min(w, bx1 + 1))] = VISIT_W * min(cnt, VISIT_CAP)
+    pen += (NARROW_COST - 1.) * (clearance < PLAN_INFLATE_M)      # narrow floor: allowed but avoided
+    for bx, by in bumps:          # where the robot got blocked before: plan another way if there is one
+        pen += BUMP_COST * (((xx - (bx - grid.ox) / res + .5) ** 2 + (yy - (by - grid.oy) / res + .5) ** 2)
+                            <= (BUMP_RADIUS_M / res) ** 2)
+
+    # Graph of 8-connected free cells; a diagonal step needs both side cells free.
+    idx = np.arange(h * w).reshape(h, w)
+    rows, cols, wts = [], [], []
+    for ddx, ddy, step in NEIGH:
+        src = ok[max(0, -ddy):h - max(0, ddy), max(0, -ddx):w - max(0, ddx)]
+        dst = ok[max(0, ddy):h + min(0, ddy) or None, max(0, ddx):w + min(0, ddx) or None]
+        both = src & dst
+        if ddx and ddy:
+            side1 = ok[max(0, -ddy):h - max(0, ddy), max(0, ddx):w + min(0, ddx) or None]
+            side2 = ok[max(0, ddy):h + min(0, ddy) or None, max(0, -ddx):w - max(0, ddx)]
+            both &= side1 & side2
+        si = idx[max(0, -ddy):h - max(0, ddy), max(0, -ddx):w - max(0, ddx)][both]
+        di = idx[max(0, ddy):h + min(0, ddy) or None, max(0, ddx):w + min(0, ddx) or None][both]
+        rows.append(si)
+        cols.append(di)
+        wts.append(step * res * (1. + pen.ravel()[di]))
+    graph = csr_matrix((np.concatenate(wts), (np.concatenate(rows), np.concatenate(cols))), shape=(h * w, h * w))
+    start = sy * w + sx
+    dist, pred = dijkstra(graph, directed=True, indices=start, return_predecessors=True)
+    dist = dist.reshape(h, w)
+    reach_mask = np.isfinite(dist)
+    reach_count = int(reach_mask.sum())
+
+    if mode == 'home':
+        hx, hy = prefer
+        if math.hypot(ax - hx, ay - hy) < HOME_REACHED_M:
+            return {'kind': 'NONE'}
+        cand = reach_mask & ok
+        cy_, cx_ = np.nonzero(cand)
+        if not len(cx_):
+            return {'kind': 'NONE'}
+        wx, wy = grid.ox + (cx_ + .5) * res, grid.oy + (cy_ + .5) * res
+        k = int(np.argmin(np.hypot(wx - hx, wy - hy)))
+        gix, giy = int(cx_[k]), int(cy_[k])
+        if gix == sx and giy == sy:
+            return {'kind': 'NONE'}
+        path, node = [], giy * w + gix
+        while node >= 0:
+            path.append(world(node % w, node // w))
+            if node == start:
+                break
+            node = int(pred[node])
+        path.reverse()
+        return {'kind': 'PATH', 'goal': world(gix, giy), 'path': path, 'cost': float(dist[giy, gix]),
+                'frontiers': 0}
+
+    if mode == 'cover':
+        lanes = lane_plan(grid, val, ok, clearance, dist, pred, reach_mask, start, w, h, res,
+                          (ax, ay), covered, blacklist, lane_room, cell, world)
+        if lanes['kind'] == 'PATH':
+            return lanes
+
+    if mode == 'cover':
+        # leftover floor the lanes could not reach: nearest uncovered spots
+        cov = np.zeros((h, w), bool)
+        for kx, ky in covered:
+            cix, ciy = cell((kx + .5) * COVER_CELL_M, (ky + .5) * COVER_CELL_M)
+            if 0 <= cix < w and 0 <= ciy < h:
+                cov[ciy, cix] = True
+        floor = reach_mask & ok & (clearance >= cover_clear)
+        total = int(floor.sum())
+        target = floor & ~cov
+        left = int(target.sum())
+        done = 1. - left / total if total else 1.
+        if total == 0 or left <= max(3, (1. - COVER_DONE_FRACTION) * total):
+            return {'kind': 'NONE', 'covered': done}
+        ty, tx = np.nonzero(target)
+        d = dist[ty, tx]
+        gxs, gys = grid.ox + (tx + .5) * res, grid.oy + (ty + .5) * res
+        err = np.abs((np.arctan2(gys - ay, gxs - ax) - heading + math.pi) % (2 * math.pi) - math.pi)
+        for bx, by in blacklist:
+            d = np.where(np.hypot(gxs - bx, gys - by) < COVER_SKIP_RADIUS_M, np.inf, d)
+        if prefer:
+            near_prefer = np.hypot(gxs - prefer[0], gys - prefer[1]) < .4
+        else:
+            near_prefer = np.zeros(len(d), bool)
+        band = np.isfinite(d) & (d >= COVER_MIN_DIST_M) & (d <= COVER_MAX_DIST_M)
+        if band.any():
+            score = np.where(band, COVER_HEADING_W * err - .5 * d - .5 * near_prefer, np.inf)
+        else:
+            score = np.where(np.isfinite(d), d, np.inf)
+        k = int(np.argmin(score))
+        if not np.isfinite(score[k]):
+            return {'kind': 'NONE', 'covered': done}
+        gix, giy = int(tx[k]), int(ty[k])
+        path, node = [], giy * w + gix
+        while node >= 0:
+            path.append(world(node % w, node // w))
+            if node == start:
+                break
+            node = int(pred[node])
+        path.reverse()
+        return {'kind': 'PATH', 'goal': world(gix, giy), 'path': path, 'cost': float(score[k]),
+                'frontiers': left, 'covered': done}
+
+    unknown = val == -1
+    touches = np.zeros((h, w), bool)
+    touches[1:, :] |= unknown[:-1, :]
+    touches[:-1, :] |= unknown[1:, :]
+    touches[:, 1:] |= unknown[:, :-1]
+    touches[:, :-1] |= unknown[:, 1:]
+    frontier = reach_mask & touches & ((xx - sx) ** 2 + (yy - sy) ** 2 > (FRONTIER_IGNORE_M / res) ** 2)
+    labels, count_labels = ndimage.label(frontier, structure=np.ones((3, 3), int))
+
+    best, count = None, 0
+    for lab in range(1, count_labels + 1):
+        cy_, cx_ = np.nonzero(labels == lab)
+        if len(cy_) < MIN_FRONTIER_CELLS:
+            continue
+        k = int(np.argmin(dist[cy_, cx_]))
+        gix, giy = int(cx_[k]), int(cy_[k])
+        gx, gy = world(gix, giy)
+        if any(math.hypot(gx - bx, gy - by) < BLACKLIST_RADIUS_M for bx, by in blacklist):
+            continue
+        path, node = [], giy * w + gix
+        while node >= 0:
+            path.append(world(node % w, node // w))
+            if node == start:
+                break
+            node = int(pred[node])
+        path.reverse()
+        look = path[-1]
+        for p in path:
+            if math.hypot(p[0] - ax, p[1] - ay) >= .45:
+                look = p
+                break
+        err = abs(wrap(math.atan2(look[1] - ay, look[0] - ax) - heading))
+        cost = float(dist[giy, gix]) + HEADING_W * err
+        if prefer and math.hypot(gx - prefer[0], gy - prefer[1]) < .6:
+            cost -= KEEP_GOAL_BONUS_M
+        count += 1
+        if best is None or cost < best[0]:
+            best = (cost, (gx, gy), path)
+    if best is None:
+        return {'kind': 'BOXED' if reach_count < MIN_REACH_CELLS else 'NONE', 'reach': reach_count}
+    return {'kind': 'PATH', 'goal': best[1], 'path': best[2], 'cost': best[0], 'frontiers': count}
+
+
+# =====================================================================
+# Explorer: decides the wheel commands (no ROS, no serial)
+# =====================================================================
+class Explorer:
+    def __init__(self, speed, turn_speed, stop_m, style='arc', allow_reverse=False,
+                 run_async=True, log=print, check_stall=True, cover=True, motion='smooth', trim=0,
+                 return_home=True, slow_m=.15):
+        self.return_home, self.slow_m = return_home, slow_m
+        self.speed, self.turn_speed, self.stop_m = speed, turn_speed, stop_m
+        self.motion = motion                # 'straight' (equal power, turn at corners) or 'smooth' (steer)
+        self.trim = trim                    # straight: + adds power to the left wheel, - to the right
+        self.turn_start, self.turn_stop = ((STRAIGHT_TURN_DEG, STRAIGHT_ALIGN_DEG) if motion == 'straight'
+                                           else (TURN_START_DEG, TURN_STOP_DEG))
+        self.check_stall = check_stall      # off in preview: the wheels are not driven
+        self.cover_enabled = cover
+        self.max_s = MAX_SESSION_S
+        self.style, self.allow_reverse = style, allow_reverse
+        self.run_async, self.log = run_async, log
+        self.state, self.message = 'IDLE', ''
+        self.reset()
+
+    def reset(self):
+        self.visits, self.reached, self.failed = {}, [], []
+        self.retried = False
+        self.mode = 'explore'
+        self.covered = set()
+        self.cover_done = 0.
+        self.cover_best, self.cover_progress_t = 0., None
+        self.path, self.path_i, self.goal = None, 0, None
+        self.plan_res, self.planning, self.next_plan = None, False, 0.
+        self.empty = self.boxed = self.errors = 0
+        self.obstacle_hits = 0
+        self.goal_hits = {}
+        self.turn_side = 0
+        self.spin, self.spin_start = deque(), None
+        self.stalls, self.ref = deque(), None
+        self.last_visit, self.last_t, self.t0 = 0., None, 0.
+        self.last_axle = None
+        self.settle_until = self.backup_until = self.escape_until = 0.
+        self.escape_side = self.last_side = 1
+        self.flip_hold = 0.
+        self.home, self.home_tries, self.done_msg = None, 0, ''
+        self.bumps, self.last_heading = [], None
+        self.grid = None
+
+    # ----- session -----
+    def start(self, now):
+        self.reset()
+        self.state, self.message, self.t0 = 'PLANNING', 'Exploring', now
+        self.log('Exploration started')
+
+    def stop(self, why):
+        if self.state in ACTIVE:
+            self.state, self.message = 'STOPPED', why
+            self.log(why)
+
+    def done(self, msg, now):
+        """Work finished: drive back to the start point first (if wanted), then DONE."""
+        if (self.return_home and self.mode != 'home' and self.home and self.last_axle
+                and math.hypot(self.last_axle[0] - self.home[0], self.last_axle[1] - self.home[1]) > HOME_REACHED_M):
+            self.mode, self.done_msg, self.empty = 'home', msg, 0
+            self.path = self.goal = None
+            self.next_plan = now
+            if self.state in ('FOLLOW', 'TURN'):
+                self.state = 'PLANNING'
+            self.log(msg + f'. Returning to the start point ({self.home[0]:.1f}, {self.home[1]:.1f})')
+            return
+        self.finish(msg)
+
+    def home_result(self):
+        d = math.hypot(self.last_axle[0] - self.home[0], self.last_axle[1] - self.home[1])
+        return self.done_msg + (', back at the start point' if d < HOME_REACHED_M + .15
+                                else f', stopped {d:.1f} m from the start point (closest it could get)')
+
+    def finish(self, msg):
+        self.state, self.message = 'DONE', msg
+        self.log(msg)
+        return 0, 0, msg
+
+    def fault(self, msg):
+        self.state, self.message = 'FAULT', msg
+        self.log('FAULT: ' + msg)
+        return 0, 0, 'FAULT: ' + msg
+
+    @property
+    def blacklist(self):
+        return self.reached + self.failed
+
+    def give_up_goal(self, why):
+        if self.mode == 'home' and self.goal:
+            self.home_tries += 1
+            self.goal, self.path, self.obstacle_hits = None, None, 0
+            self.log(f'Way back blocked ({why}), try {self.home_tries} of {HOME_GIVE_UP}')
+            return
+        if self.goal:
+            self.failed.append(self.goal)
+            self.log(f'Gave up goal ({self.goal[0]:.1f}, {self.goal[1]:.1f}): {why}')
+        self.goal, self.path, self.obstacle_hits = None, None, 0
+
+    # ----- planning (background thread on the robot) -----
+    def start_plan(self, now, axle, heading, live):
+        snap = (self.grid, axle, heading, dict(self.visits), list(self.blacklist), live,
+                self.home if self.mode == 'home' else self.goal,
+                self.mode, frozenset(self.covered),
+                COVER_TARGET_CLEAR_M if self.style == 'pivot' else ARC_COVER_CLEAR_M,
+                self.stop_m - AXLE_X + .05,     # lane ends: room for the stop distance ahead
+                tuple(self.bumps))
+        self.planning, self.next_plan = True, now + PLAN_PERIOD_S
+        if self.run_async:
+            threading.Thread(target=self.plan_worker, args=(snap,), daemon=True).start()
+        else:
+            self.plan_worker(snap)
+
+    def plan_worker(self, snap):
+        try:
+            res = compute_plan(*snap)
+        except Exception as e:
+            res = {'kind': 'ERROR', 'error': repr(e)}
+        self.plan_res, self.planning = res, False
+
+    def take_plan(self, now):
+        res, self.plan_res = self.plan_res, None
+        if res is None:
+            return
+        kind = res['kind']
+        if kind == 'PATH':
+            old = self.goal
+            self.goal, self.path, self.path_i = res['goal'], res['path'], 0
+            self.empty = self.boxed = self.errors = 0
+            if 'covered' in res:
+                if res['covered'] > self.cover_best + .01:
+                    self.cover_best, self.cover_progress_t = res['covered'], now
+                self.cover_done = res['covered']
+            if (self.mode == 'cover' and self.cover_progress_t is not None
+                    and now - self.cover_progress_t > COVER_STALL_S):
+                self.done(f'DONE: covered {100 * self.cover_done:.0f}% of the reachable floor '
+                          f'(the rest could not be reached)', now)
+                return
+            if old is None or math.hypot(old[0] - self.goal[0], old[1] - self.goal[1]) > .5:
+                self.obstacle_hits = 0
+                if self.mode == 'home':
+                    self.log(f'Way back: heading to ({self.goal[0]:.1f}, {self.goal[1]:.1f})')
+                elif self.mode == 'cover':
+                    self.log(f'Cover target ({self.goal[0]:.1f}, {self.goal[1]:.1f}): '
+                             f'{100 * self.cover_done:.0f}% of the floor covered')
+                else:
+                    self.log(f'Goal ({self.goal[0]:.1f}, {self.goal[1]:.1f}): {res["frontiers"]} frontiers left')
+            if self.state == 'PLANNING':
+                self.state = 'FOLLOW'
+        elif kind == 'NONE':
+            self.path = self.goal = None
+            self.empty += 1
+            ready = now - self.t0 >= MIN_RUN_BEFORE_DONE_S and self.grid.known_m2() >= MIN_KNOWN_M2
+            if self.mode == 'home':
+                self.finish(self.home_result())
+            elif self.mode == 'cover' and self.empty < DONE_AFTER_EMPTY_PLANS:
+                if self.state in ('FOLLOW', 'TURN'):
+                    self.state = 'PLANNING'
+            elif self.mode == 'cover':
+                self.cover_done = res.get('covered', self.cover_done)
+                if self.failed and not self.retried:
+                    self.retried, self.empty = True, 0
+                    self.failed.clear()
+                else:
+                    self.done(f'DONE: covered {100 * self.cover_done:.0f}% of the reachable floor '
+                              f'({self.grid.known_m2():.1f} m2 mapped)', now)
+            elif self.empty >= DONE_AFTER_EMPTY_PLANS and ready and self.cover_enabled:
+                self.mode, self.empty, self.retried = 'cover', 0, False
+                self.cover_progress_t = now
+                self.failed.clear()
+                self.reached.clear()
+                self.next_plan = now
+                self.log(f'Exploration finished ({self.grid.known_m2():.1f} m2 mapped). Now covering the floor.')
+                if self.state in ('FOLLOW', 'TURN'):
+                    self.state = 'PLANNING'
+            elif self.empty >= DONE_AFTER_EMPTY_PLANS and ready:
+                if self.failed and not self.retried:
+                    self.retried, self.empty = True, 0
+                    self.log(f'Retrying {len(self.failed)} skipped spot(s) once')
+                    self.failed.clear()
+                elif self.failed:
+                    self.done(f'DONE: explored all it could reach ({self.grid.known_m2():.1f} m2 mapped, '
+                              f'{len(self.failed)} spot(s) too tight to reach)', now)
+                else:
+                    self.done(f'DONE: no unexplored area left ({self.grid.known_m2():.1f} m2 mapped)', now)
+            elif self.state in ('FOLLOW', 'TURN'):
+                self.state = 'PLANNING'
+        elif kind == 'BOXED':
+            self.path = self.goal = None
+            self.boxed += 1
+            if self.boxed >= 3:
+                self.fault('boxed in: no free floor to move to')
+        elif kind == 'NOMAP':
+            self.path = self.goal = None
+        else:
+            self.errors += 1
+            self.log('Planner error: ' + res.get('error', '?'))
+            if self.errors >= 3:
+                self.fault('planner error')
+
+    # ----- one control tick -----
+    def update(self, now, axle, heading, grid, view, live):
+        """axle (x, y) and heading on the map; view from scan_view; live = scan points on the map."""
+        if self.state not in ACTIVE:
+            return 0, 0, self.state + (': ' + self.message if self.message else '')
+        self.grid = grid
+        ax, ay = axle
+        self.last_axle, self.last_heading = axle, heading
+        if self.home is None:
+            self.home = axle                    # where the run started: drive back here at the end
+        dt = .1 if self.last_t is None else min(.5, now - self.last_t)
+        self.last_t = now
+        if now - self.last_visit >= .2:
+            key = (int(math.floor(ax / VISIT_CELL_M)), int(math.floor(ay / VISIT_CELL_M)))
+            self.visits[key] = self.visits.get(key, 0) + 1
+            self.last_visit = now
+        self.mark_covered(ax, ay, heading)
+        if now - self.t0 > self.max_s:
+            return self.finish(f'DONE: {self.max_s / 60:.0f} minute limit reached'
+                               + (f', floor covered {100 * self.cover_done:.0f}%' if self.mode == 'cover' else ''))
+
+        self.take_plan(now)
+        if self.mode == 'home' and self.state in ACTIVE and (
+                self.home_tries >= HOME_GIVE_UP
+                or math.hypot(ax - self.home[0], ay - self.home[1]) < HOME_REACHED_M):
+            self.finish(self.home_result())
+        if self.state not in ACTIVE:
+            return 0, 0, self.state + ': ' + self.message
+        if not self.planning and now >= self.next_plan and (self.mode == 'explore' or not self.path):
+            self.start_plan(now, axle, heading, live)
+
+        if view is None or not view.front_seen:
+            self.ref = None
+            return 0, 0, 'WAIT: front scan incomplete'
+        if self.state == 'BACKUP':
+            self.ref = None
+            if now < self.backup_until and view.rear_seen and view.rear > .20:
+                return -self.turn_speed, -self.turn_speed, 'BACKUP: making room'
+            self.state, self.path, self.next_plan = 'PLANNING', None, now
+            return 0, 0, 'BACKUP done'
+        if self.state == 'ESCAPE':
+            self.ref = None
+            if view.front > self.stop_m + ESCAPE_CLEAR_M or now > self.escape_until:
+                self.state, self.path, self.next_plan = 'PLANNING', None, now
+                return 0, 0, 'ESCAPE done: way ahead is open, new plan'
+            # keep one direction: switching sides walks the robot into the corner
+            for side in (self.escape_side,):
+                cmd = self.turn_cmd(side)
+                if view.turn_seen and motion_clear(view.points, *cmd):
+                    return (*cmd, f'ESCAPE: turning {"left" if side > 0 else "right"} away from the obstacle '
+                                  f'({view.front:.2f} m ahead)')
+            self.state, self.settle_until = 'SETTLE', now + BLOCK_PAUSE_S
+            return 0, 0, 'STOP: boxed in, no room to turn either way'
+        if self.state == 'SETTLE':
+            self.ref = None
+            if now < self.settle_until:
+                return 0, 0, 'SETTLE: letting the map catch up'
+            self.state, self.path, self.next_plan = 'PLANNING', None, now
+            return 0, 0, 'PLANNING'
+        if self.state == 'PLANNING' or not self.path:
+            self.ref, self.state = None, 'PLANNING'
+            return 0, 0, {'cover': 'PLANNING: looking for floor not covered yet',
+                          'home': 'PLANNING: way back to the start point'}.get(
+                              self.mode, 'PLANNING: looking for unexplored area')
+        left, right, reason = self.follow(now, dt, ax, ay, heading, view)
+        # Slow zone: something within --slow-cm in front of the stop line -> no steering boost,
+        # both wheels at most --speed (the slowest power that still moves the robot).
+        if left > 0 and right > 0 and view.front < self.stop_m + self.slow_m:
+            top = max(left, right)
+            if top > self.speed:
+                left, right = round(left * self.speed / top), round(right * self.speed / top)
+                left, right = max(left, self.speed - 15), max(right, self.speed - 15)
+            reason = 'SLOW ' + reason
+        return left, right, reason
+
+    def mark_covered(self, ax, ay, heading):
+        """Floor squares under the body (axle-referenced footprint) count as covered."""
+        c, s = math.cos(heading), math.sin(heading)
+        k0x, k0y = int(math.floor(ax / COVER_CELL_M)), int(math.floor(ay / COVER_CELL_M))
+        for kx in range(k0x - 5, k0x + 6):
+            for ky in range(k0y - 5, k0y + 6):
+                dx, dy = (kx + .5) * COVER_CELL_M - ax, (ky + .5) * COVER_CELL_M - ay
+                fx, fy = c * dx + s * dy, -s * dx + c * dy
+                if -BACK <= fx + AXLE_X <= FRONT and abs(fy) <= HALF_WIDTH:
+                    self.covered.add((kx, ky))
+
+    def turn_cmd(self, side):
+        if self.style == 'arc':
+            return (0, self.turn_speed) if side > 0 else (self.turn_speed, 0)
+        return -side * self.turn_speed, side * self.turn_speed
+
+    def follow(self, now, dt, ax, ay, heading, view):
+        path = self.path
+        while self.path_i < len(path) - 1 and math.hypot(path[self.path_i][0] - ax, path[self.path_i][1] - ay) < .15:
+            self.path_i += 1
+        gx, gy = self.goal
+        cover = self.mode == 'cover'
+        if self.mode == 'home' and math.hypot(self.home[0] - ax, self.home[1] - ay) < HOME_REACHED_M:
+            self.finish(self.home_result())
+            return 0, 0, 'DONE'
+        if math.hypot(gx - ax, gy - ay) < (COVER_REACHED_M if cover else GOAL_REACHED_M):
+            if self.mode == 'home':
+                self.finish(self.home_result())
+                return 0, 0, 'DONE'
+            if not cover:
+                self.log('Goal reached')
+                self.reached.append(self.goal)
+            else:
+                r = int(math.ceil(COVER_REACHED_M / COVER_CELL_M))
+                k0x, k0y = int(math.floor(gx / COVER_CELL_M)), int(math.floor(gy / COVER_CELL_M))
+                for kx in range(k0x - r, k0x + r + 1):
+                    for ky in range(k0y - r, k0y + r + 1):
+                        if math.hypot((kx + .5) * COVER_CELL_M - gx, (ky + .5) * COVER_CELL_M - gy) <= COVER_REACHED_M:
+                            self.covered.add((kx, ky))
+            self.goal, self.path = None, None
+            self.state, self.obstacle_hits, self.ref = 'SETTLE', 0, None
+            self.settle_until = now + (COVER_SETTLE_S if cover else SETTLE_S)
+            return 0, 0, 'Target reached' if cover else 'Goal reached'
+        j = self.path_i
+        while j < len(path) - 1 and math.hypot(path[j][0] - ax, path[j][1] - ay) < LOOKAHEAD_M:
+            j += 1
+        if self.motion == 'straight':
+            j = self.leg_end(ax, ay)
+        tx, ty = path[j]
+        err = wrap(math.atan2(ty - ay, tx - ax) - heading)
+        self.last_side = 1 if err >= 0 else -1
+
+        if self.state == 'TURN':
+            if abs(err) < math.radians(self.turn_stop):
+                self.state = 'FOLLOW'
+            # keep the chosen direction: near 180 deg the sign of err flips back and forth
+        elif abs(err) > math.radians(self.turn_start):
+            self.state, self.turn_side = 'TURN', (1 if err > 0 else -1)
+
+        seen = bool(view.turn_seen)
+        ok = lambda cmd: seen and motion_clear(view.points, *cmd)
+        if self.state == 'TURN':
+            side = self.turn_side
+            corr = STEER_LIMIT * self.speed * side          # wide forward curve toward the goal side
+            options = [(self.turn_cmd(side), f'TURN {"left" if side > 0 else "right"} toward goal '
+                                              f'({math.degrees(err):+.0f} deg)', False)]
+            if view.front > self.stop_m + CURVE_CLEAR_M:
+                options.append((steer(self.speed, corr),
+                                f'CURVE {"left" if side > 0 else "right"}: no room to turn on the spot', False))
+            if now >= self.flip_hold and abs(err) > math.radians(90):
+                # long way round only for big turns; one change of direction per turn (no shuffle)
+                options.append((self.turn_cmd(-side), f'TURN {"left" if side < 0 else "right"} '
+                                                       '(long way round, other side blocked)', True))
+            for cmd, text, flip in options:
+                if ok(cmd):
+                    if flip:
+                        self.turn_side, self.flip_hold = -side, now + FLIP_HOLD_S
+                    (left, right), reason = cmd, text
+                    break
+            else:
+                if abs(err) < math.radians(45) and view.front > self.stop_m + CURVE_CLEAR_M:
+                    # small correction not possible yet: keep going straight until there is room
+                    left, right = self.speed + max(0, self.trim), self.speed + max(0, -self.trim)
+                    return self.watch(now, dt, ax, ay, heading, left, right,
+                                      f'STRAIGHT (no room to turn yet, path {math.degrees(err):+.0f} deg)')
+                return self.blocked(now, view, 'no room to turn toward the goal')
+        else:
+            if view.front <= self.stop_m:
+                return self.blocked(now, view, f'obstacle {view.front:.2f} m ahead')
+            if self.motion == 'straight':
+                left, right = self.speed + max(0, self.trim), self.speed + max(0, -self.trim)
+                reason = f'STRAIGHT to ({tx:.1f}, {ty:.1f}), {math.hypot(tx - ax, ty - ay):.1f} m'
+                if self.mode == 'cover':
+                    reason += f', floor covered {100 * self.cover_done:.0f}%'
+                return self.watch(now, dt, ax, ay, heading, left, right, reason)
+            limit = STEER_LIMIT * self.speed
+            corr = max(-limit, min(limit, STEER_GAIN * err))
+            steered = steer(self.speed, corr)
+            target = f'to ({gx:.1f}, {gy:.1f}), {math.hypot(gx - ax, gy - ay):.1f} m'
+            if self.mode == 'cover':
+                target += f', floor covered {100 * self.cover_done:.0f}%'
+            if ok(steered):
+                (left, right), reason = steered, 'DRIVE ' + target
+            elif ok(steer(self.speed, corr / 3)):
+                left, right = steer(self.speed, corr / 3)
+                reason = 'DRIVE (gentle steering, tight space) ' + target
+            elif abs(err) < math.radians(TURN_STOP_DEG):     # same limit TURN uses to hand back: no ping-pong
+                left = right = self.speed
+                reason = 'DRIVE straight (no room to steer) ' + target
+            else:
+                # no room to steer and the path is not straight ahead: use the turn routine,
+                # which tries a turn, a wide curve, the long way round, or stops and re-plans
+                self.state, self.turn_side = 'TURN', (1 if err > 0 else -1)
+                return 0, 0, 'TURN needed: no room to steer toward the path'
+
+        return self.watch(now, dt, ax, ay, heading, left, right, reason)
+
+    def leg_end(self, ax, ay):
+        """Furthest path point reachable on one straight line from the robot."""
+        path, best = self.path, self.path_i
+        for k in range(self.path_i, len(path)):
+            kx, ky = path[k]
+            seg = math.hypot(kx - ax, ky - ay)
+            if seg > LEG_MAX_M:
+                break
+            if seg > 1e-6:
+                ux, uy = (kx - ax) / seg, (ky - ay) / seg
+                if any(abs((path[m][0] - ax) * uy - (path[m][1] - ay) * ux) > LEG_TOLERANCE_M
+                       for m in range(self.path_i, k)):
+                    break
+            best = k
+        return best
+
+    def watch(self, now, dt, ax, ay, heading, left, right, reason):
+        """Turn-time limits and stall check for every moving command."""
+        turning = left * right <= 0
+        if turning:
+            self.spin_start = self.spin_start or now
+            self.spin.append((now, dt))
+        else:
+            self.spin_start = None
+        while self.spin and now - self.spin[0][0] > SPIN_WINDOW_S:
+            self.spin.popleft()
+        if ((self.spin_start is not None and now - self.spin_start > SPIN_MAX_CONT_S)
+                or sum(d for _, d in self.spin) > SPIN_BUDGET_S):
+            self.spin.clear()
+            self.spin_start = None
+            self.state, self.next_plan = 'PLANNING', now
+            self.give_up_goal('turned too long')
+            return 0, 0, 'Turned too long: new goal'
+
+        if self.ref is None:
+            self.ref = (now, ax, ay, heading)
+        elif math.hypot(ax - self.ref[1], ay - self.ref[2]) > STALL_MOVE_M or abs(wrap(heading - self.ref[3])) > .2:
+            self.ref = (now, ax, ay, heading)
+        elif now - self.ref[0] > STALL_S and self.check_stall:
+            return self.stalled(now, None)
+        return left, right, reason
+
+    def blocked(self, now, view, why):
+        self.obstacle_hits += 1
+        if self.last_axle and self.last_heading is not None and view is not None and math.isfinite(view.front):
+            d = min(view.front, 1.) - AXLE_X       # obstacle ahead, from the axle
+            self.bumps.append((self.last_axle[0] + d * math.cos(self.last_heading),
+                               self.last_axle[1] + d * math.sin(self.last_heading)))
+            del self.bumps[:-BUMP_MEMORY]
+        self.ref, self.path, self.next_plan = None, None, now
+        if self.goal:
+            key = (round(self.goal[0], 1), round(self.goal[1], 1))
+            self.goal_hits[key] = self.goal_hits.get(key, 0) + 1
+            near = self.last_axle and math.hypot(self.goal[0] - self.last_axle[0],
+                                                 self.goal[1] - self.last_axle[1]) < .8
+            if (self.goal_hits[key] >= OBSTACLE_RETRIES or self.obstacle_hits >= OBSTACLE_RETRIES
+                    or (self.mode == 'cover' and near)):
+                self.give_up_goal(why)
+        if self.allow_reverse and view.rear_seen and view.rear > .20:
+            self.state, self.backup_until = 'BACKUP', now + .6
+            return -self.turn_speed, -self.turn_speed, 'BACKUP: ' + why
+        if view.front <= self.stop_m + ESCAPE_CLEAR_M:
+            # cannot reverse: turn on the spot (arc) until the way ahead is open, then re-plan
+            # turn toward the side that can turn further (the goal side when equal):
+            # without reverse, turning into the tighter side walks the robot into a corner
+            side = self.last_side or 1
+            if view.turn_seen and (clear_angle(view.points, self.turn_cmd(-side))
+                                   > clear_angle(view.points, self.turn_cmd(side))):
+                side = -side
+            for sd in (side, -side):
+                if view.turn_seen and motion_clear(view.points, *self.turn_cmd(sd)):
+                    self.state, self.escape_side, self.escape_until = 'ESCAPE', sd, now + ESCAPE_MAX_S
+                    return 0, 0, 'STOP: ' + why + ', turning away'
+        self.state, self.settle_until = 'SETTLE', now + BLOCK_PAUSE_S
+        return 0, 0, 'STOP: ' + why + ', planning around it'
+
+    def stalled(self, now, view):
+        self.stalls.append(now)
+        while self.stalls and now - self.stalls[0] > 120.:
+            self.stalls.popleft()
+        self.ref, self.next_plan = None, now
+        self.give_up_goal('wheels commanded but the robot did not move')
+        if len(self.stalls) >= MAX_STALLS:
+            return self.fault('robot not moving (3 stalls in 2 minutes): check wheels and power')
+        self.state = 'PLANNING'
+        return 0, 0, 'STALL: robot did not move, new goal'
+
+
+# =====================================================================
+# ROS node
+# =====================================================================
+WHEEL_TEST_POWER = 85            # one wheel at a time during the start-up wheel check
+WHEEL_TEST_MAX_S = 2.5
+WHEEL_TEST_TURN_DEG = 30
+
+
+def parse_wheel_map(text):
+    """'L+R+' = ESP32 channel L drives the left wheel forward, channel R the right wheel forward."""
+    t = text.strip().upper().replace(',', '')
+    if len(t) != 4 or t[0] not in 'LR' or t[2] not in 'LR' or t[0] == t[2] or t[1] not in '+-' or t[3] not in '+-':
+        raise ValueError(f'bad --wheel-map {text!r}: use e.g. L+R+, R+L+, L-R-')
+    phys = {'L': 'left', 'R': 'right'}
+    return {'L': (phys[t[0]], 1 if t[1] == '+' else -1), 'R': (phys[t[2]], 1 if t[3] == '+' else -1)}
+
+
+def wheel_map_text(wmap):
+    return ''.join(wmap[ch][0][0].upper() + ('+' if wmap[ch][1] > 0 else '-') for ch in ('L', 'R'))
+
+
+def to_esp32(wmap, left, right):
+    """Wanted power for the physical left/right wheel -> ESP32 'L R' values."""
+    out = {ch: d * (left if phys == 'left' else right) for ch, (phys, d) in wmap.items()}
+    return out['L'], out['R']
+
+
+def classify_wheel(turn, forward):
+    """One ESP32 channel driven forward alone: robot turn (rad, + = left) and axle travel
+    (m, + = forward) tell which physical wheel it is and which way it spins.
+    Left wheel forward: turns right and moves forward. Right wheel forward: turns left, forward."""
+    if abs(turn) < math.radians(8) or abs(forward) < .02:
+        return None
+    phys = 'left' if (turn < 0) == (forward > 0) else 'right'
+    return phys, (1 if forward > 0 else -1)
+
+
+def run(args):
+    import fcntl
+    import rclpy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+    from rclpy.time import Time
+    from nav_msgs.msg import OccupancyGrid
+    from sensor_msgs.msg import LaserScan
+    from tf2_ros import Buffer, TransformListener
+
+    mapping = Path.home() / 'robot_mapping'
+    sys.path.insert(0, str(mapping))
+    import exploration_core
+    from exploration_core import scan_view
+    set_scan_filter_body(exploration_core)
+
+    exp = Explorer(args.speed, args.turn_speed, args.stop_cm / 100, args.turn_style, args.allow_reverse,
+                   log=lambda m: print('>> ' + m, flush=True), check_stall=args.drive,
+                   cover=args.clean, motion=args.motion, trim=args.trim, return_home=args.return_home,
+                   slow_m=args.slow_cm / 100)
+    exp.max_s = args.max_minutes * 60
+    kick = Kick(args.kick, args.kick_ms / 1000)
+    with ExitStack() as stack:
+        rclpy.init(args=[])
+        stack.callback(lambda: rclpy.shutdown() if rclpy.ok() else None)
+        node = rclpy.create_node('lidar_explore')
+        stack.callback(node.destroy_node)
+        port = None
+        if args.drive:
+            from robot_explore import ESP32_PORT, open_esp32
+            lock = stack.enter_context((mapping / 'logs' / 'exploration.lock').open('a'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit('Another wheel controller is running. Stop it (or the app service) first.')
+            port = open_esp32(ESP32_PORT)
+            stack.callback(port.close)
+            stack.callback(safe_stop, port)
+            write_and_ack(port, '0 0 0 0')
+
+        buf = Buffer()
+        TransformListener(buf, node)
+        lock_msgs = threading.Lock()
+        latest = {'scan': None, 'scan_t': 0., 'map': None, 'map_seq': 0}
+
+        # Callbacks only keep the newest message; the control loop does the work.
+        def on_scan(msg):
+            with lock_msgs:
+                latest['scan'], latest['scan_t'] = msg, time.monotonic()
+
+        def on_map(msg):
+            with lock_msgs:
+                latest['map'] = msg
+                latest['map_seq'] += 1
+
+        node.create_subscription(LaserScan, '/scan', on_scan, qos_profile_sensor_data)
+        node.create_subscription(OccupancyGrid, '/map', on_map,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        node.create_subscription(OccupancyGrid, '/map', on_map, qos_profile_sensor_data)
+        spinner = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+        spinner.start()
+
+        st = {'grid': None, 'map_seq': -1, 'map_frame': 'map', 'reason': None, 'log': 0., 'stale_since': None,
+              'ages': (0., 0.)}
+
+        def read_inputs():
+            """Latest scan view, map grid and pose, plus why anything is missing."""
+            with lock_msgs:
+                scan, scan_t, msg, seq = latest['scan'], latest['scan_t'], latest['map'], latest['map_seq']
+            if msg is not None and seq != st['map_seq']:
+                i = msg.info
+                st['grid'] = Grid(i.width, i.height, i.resolution, i.origin.position.x, i.origin.position.y,
+                                  np.asarray(msg.data, dtype=np.int16))
+                st['map_frame'], st['map_seq'] = msg.header.frame_id or 'map', seq
+            problems = []
+            view = None
+            if scan is None:
+                problems.append('no /scan yet')
+            elif time.monotonic() - scan_t > .6:
+                problems.append(f'/scan {time.monotonic() - scan_t:.1f} s old')
+            else:
+                view = scan_view(scan, allow_front_no_return=True)
+            if st['grid'] is None:
+                problems.append('no /map yet')
+            laser = scan.header.frame_id if scan is not None and scan.header.frame_id else 'laser'
+            pose = None
+
+            def newest_tf(parent, child):
+                tf = buf.lookup_transform(parent, child, Time())
+                age = (node.get_clock().now() - Time.from_msg(tf.header.stamp)).nanoseconds * 1e-9
+                q, t = tf.transform.rotation, tf.transform.translation
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                return (t.x, t.y, yaw), age
+
+            # Newest RF2O motion (odom->laser) on top of the latest SLAM correction (map->odom),
+            # like Nav2 does: the correction is allowed to be older because it changes slowly.
+            try:
+                (ox, oy, oyaw), age_ol = newest_tf(args.odom_frame, laser)
+                try:
+                    (mx, my, myaw), age_mo = newest_tf(st['map_frame'], args.odom_frame)
+                except Exception as e:
+                    raise LookupError(f'no {st["map_frame"]}->{args.odom_frame} from SLAM ({type(e).__name__})')
+                if age_ol > POSE_MAX_AGE_S:
+                    problems.append(f'{args.odom_frame}->{laser} (RF2O) {age_ol:.1f} s old')
+                elif age_mo > MAP_CORR_MAX_AGE_S:
+                    problems.append(f'{st["map_frame"]}->{args.odom_frame} (SLAM) {age_mo:.0f} s old')
+                else:
+                    c0, s0 = math.cos(myaw), math.sin(myaw)
+                    lx, ly = mx + c0 * ox - s0 * oy, my + s0 * ox + c0 * oy
+                    heading = wrap(myaw + oyaw + (math.pi if LASER_BACKWARD else 0.))
+                    pose = ((lx + AXLE_X * math.cos(heading), ly + AXLE_X * math.sin(heading)), heading, (lx, ly))
+                    st['ages'] = (age_ol, age_mo)
+            except LookupError as e:
+                problems.append(str(e))
+            except Exception as e:
+                problems.append(f'no {args.odom_frame}->{laser} from RF2O ({type(e).__name__})')
+            return view, st['grid'], pose, problems
+
+        mode = 'DRIVE' if args.drive else 'PREVIEW'
+        print(f'{mode} exploration ({BUILD}): speed {args.speed}, turn {args.turn_speed}, '
+              f'start push {args.kick or "off"}, {args.turn_style} turns, '
+              f'reverse {"allowed" if args.allow_reverse else "off"}, stop at {args.stop_cm} cm.', flush=True)
+        deadline = time.monotonic() + 20.
+        shown = 0.
+        while time.monotonic() < deadline:
+            view, grid, pose, problems = read_inputs()
+            if not problems:
+                break
+            if time.monotonic() - shown >= 2.:
+                print('Waiting: ' + '; '.join(problems), flush=True)
+                shown = time.monotonic()
+            time.sleep(.2)
+        if problems:
+            raise RuntimeError('not ready after 20 s: ' + '; '.join(problems))
+        print(f'Ready: robot at ({pose[0][0]:.2f}, {pose[0][1]:.2f}) heading {math.degrees(pose[1]):.0f} deg, '
+              f'{grid.known_m2():.1f} m2 already mapped. Position age: RF2O {st["ages"][0]:.2f} s, '
+              f'SLAM correction {st["ages"][1]:.1f} s.', flush=True)
+        if args.yes:
+            print('Started from the app (no Enter prompt).', flush=True)
+        else:
+            input('Area clear, emergency stop in reach? Press Enter to start exploring (Ctrl+C stops): ')
+
+        wmap = parse_wheel_map(args.wheel_map) if args.wheel_map else None
+        if args.drive and wmap is None:
+            # Start-up wheel check: drive each ESP32 channel alone for a moment and watch the
+            # LiDAR pose. Finds swapped left/right wheels and wheels that spin the wrong way.
+            print('Wheel check: each wheel moves alone for about 2 s (the robot turns ~30 deg twice).', flush=True)
+            wmap = {}
+            for ch in ('L', 'R'):
+                time.sleep(.6)
+                _, _, p0, prob = read_inputs()
+                if prob:
+                    raise RuntimeError('wheel check: ' + '; '.join(prob))
+                t_end = time.monotonic() + WHEEL_TEST_MAX_S
+                while time.monotonic() < t_end:
+                    cmd = (WHEEL_TEST_POWER, 0) if ch == 'L' else (0, WHEEL_TEST_POWER)
+                    write_and_ack(port, f'{cmd[0]} {cmd[1]} 0 0')
+                    time.sleep(.08)
+                    _, _, p, prob = read_inputs()
+                    if not prob and abs(wrap(p[1] - p0[1])) > math.radians(WHEEL_TEST_TURN_DEG):
+                        break
+                write_and_ack(port, '0 0 0 0')
+                time.sleep(.8)                      # let RF2O and the TF catch up
+                _, _, p1, prob = read_inputs()
+                if prob:
+                    raise RuntimeError('wheel check: ' + '; '.join(prob))
+                turn = wrap(p1[1] - p0[1])
+                mid = p0[1] + turn / 2
+                forward = (p1[0][0] - p0[0][0]) * math.cos(mid) + (p1[0][1] - p0[0][1]) * math.sin(mid)
+                found = classify_wheel(turn, forward)
+                print(f'  ESP32 channel {ch}: robot turned {math.degrees(turn):+.0f} deg, moved {forward * 100:+.0f} cm'
+                      + (f' -> {found[0]} wheel, {"forward" if found[1] > 0 else "REVERSED"}' if found
+                         else ' -> did not move enough'), flush=True)
+                if found is None:
+                    raise RuntimeError(f'wheel check: channel {ch} did not move the robot. '
+                                       'Check that wheel, its power and the BTS7960, or try --wheel-map L+R+')
+                wmap[ch] = found
+            if wmap['L'][0] == wmap['R'][0]:
+                raise RuntimeError('wheel check: both channels look like the same wheel. Re-run on a flat floor, '
+                                   'or give --wheel-map by hand.')
+            print(f'Wheel check done: --wheel-map {wheel_map_text(wmap)}'
+                  + ('' if wheel_map_text(wmap) == 'L+R+' else '  (corrected automatically)')
+                  + '. Add that option next time to skip the check.', flush=True)
+        wmap = wmap or parse_wheel_map('L+R+')
+        if args.drive and args.mop:
+            write_and_ack(port, 'MOP 1 1')          # mop relays on until STOP (Ctrl+C / DONE)
+            print('Mop motors ON.', flush=True)
+        exp.start(time.monotonic())
+
+        next_tick = time.monotonic()
+        while rclpy.ok():
+            next_tick += .1                                    # 10 Hz control loop
+            time.sleep(max(0., next_tick - time.monotonic()))
+            now = time.monotonic()
+            view, grid, pose, problems = read_inputs()
+            if problems:
+                left = right = 0
+                reason = 'WAIT: ' + '; '.join(problems)
+                st['stale_since'] = st['stale_since'] or now
+                if now - st['stale_since'] > DATA_FAULT_S:
+                    exp.fault('inputs missing for 15 s: ' + '; '.join(problems))
+            else:
+                st['stale_since'] = None
+                axle, heading, (lx, ly) = pose
+                c, s = math.cos(heading), math.sin(heading)
+                live = [(lx + c * x - s * y, ly + s * x + c * y)
+                        for x, y in (view.points if view else ())[::2] if x * x + y * y < LIVE_RANGE_M ** 2]
+                left, right, reason = exp.update(now, axle, heading, grid, view, live)
+            esp_l, esp_r = kick.apply(*to_esp32(wmap, left, right), now)
+            if args.drive:
+                write_and_ack(port, f'{esp_l} {esp_r} {1 if args.water else 0} 0')
+            if reason != st['reason'] or now - st['log'] >= 2.:
+                area = grid.known_m2() if grid else 0.
+                print(f'{mode} {reason} | mapped {area:.1f} m2 | wheels {left} {right}', flush=True)
+                st['reason'], st['log'] = reason, now
+            if exp.state in ('DONE', 'FAULT', 'STOPPED'):
+                if args.drive:
+                    write_and_ack(port, 'STOP')         # wheels, mop and pump off
+                break
+            if now - next_tick > 1.:
+                next_tick = now                                # do not try to catch up after a long pause
+        if exp.state == 'DONE' and args.save_map:
+            target = mapping / 'maps' / time.strftime('explore_%Y%m%d_%H%M%S')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                subprocess.run(['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', str(target),
+                                '--ros-args', '-p', 'save_map_timeout:=10.0'], check=True, timeout=25)
+                print(f'Map saved: {target}.pgm', flush=True)
+            except Exception as e:
+                print(f'Map not saved ({type(e).__name__}); run save-map.sh by hand.', flush=True)
+    print(f'Stopped ({exp.state}). Wheels 0 0.', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--drive', action='store_true', help='send wheel commands to the ESP32')
+    parser.add_argument('--speed', type=int, default=65, help='cruising power')
+    parser.add_argument('--turn-speed', type=int, default=None, help='turning power, default = --speed')
+    parser.add_argument('--kick', type=int, default=0, help='start-up push power, 0 = off')
+    parser.add_argument('--kick-ms', type=int, default=300, help='start-up push length in ms, 100..1000')
+    parser.add_argument('--turn-style', choices=('arc', 'pivot'), default='arc',
+                        help='arc: one wheel forward, no reverse needed (default); pivot: spin on the spot')
+    parser.add_argument('--motion', choices=('straight', 'smooth'), default='smooth',
+                        help='smooth: steer along the path like the video (default); '
+                             'straight: equal power on both wheels, stop and turn at corners')
+    parser.add_argument('--trim', type=int, default=0,
+                        help='straight motion: extra power for one wheel so it drives straight '
+                             '(+N = left wheel, -N = right wheel; use if it drifts)')
+    parser.add_argument('--allow-reverse', action='store_true', help='back up when blocked (needs working reverse)')
+    parser.add_argument('--stop-cm', type=int, default=None,
+                        help='stop distance from the LiDAR; default 40 for arc turns, 30 for pivot turns')
+    parser.add_argument('--no-save-map', dest='save_map', action='store_false', help='do not save the map at DONE')
+    parser.add_argument('--odom-frame', default='odom', help='odometry frame published by RF2O (default odom)')
+    parser.add_argument('--explore-only', action='store_true',
+                        help='explore and map only (this is the default now)')
+    parser.add_argument('--yes', action='store_true', help='start without the Enter prompt (used by the app)')
+    parser.add_argument('--mop', action='store_true', help='turn the mop motors on for the whole run')
+    parser.add_argument('--water', action='store_true',
+                        help='allow the water pump while driving forward (pulses 1 s on, 6 s off)')
+    parser.add_argument('--slow-cm', type=int, default=15,
+                        help='slow down when something is this close in front of the stop line (default 15)')
+    parser.add_argument('--no-return', dest='return_home', action='store_false',
+                        help='stay where it finishes instead of driving back to the start point')
+    parser.add_argument('--clean', action='store_true',
+                        help='after mapping, drive cleaning lanes over the whole floor')
+    parser.add_argument('--wheel-map', default=None,
+                        help='skip the start-up wheel check, e.g. L+R+ (normal) or R+L+ (swapped); '
+                             'the check prints the right value')
+    parser.add_argument('--max-minutes', type=float, default=15., help='session limit, 1..60 minutes (default 15)')
+    args = parser.parse_args()
+    args.turn_speed = args.speed if args.turn_speed is None else args.turn_speed
+    if args.stop_cm is None:
+        args.stop_cm = 40 if args.turn_style == 'arc' else 30
+    for name in ('speed', 'turn_speed'):
+        if not 20 <= getattr(args, name) <= 200:
+            parser.error(f'--{name.replace("_", "-")} must be 20..200')
+    if args.kick and not max(args.speed, args.turn_speed) <= args.kick <= 200:
+        parser.error('--kick must be 0, or between the highest speed and 200')
+    if not 100 <= args.kick_ms <= 1000:
+        parser.error('--kick-ms must be 100..1000')
+    if not 1 <= args.max_minutes <= 60:
+        parser.error('--max-minutes must be 1..60')
+    if args.wheel_map:
+        try:
+            parse_wheel_map(args.wheel_map)
+        except ValueError as e:
+            parser.error(str(e))
+    if not -40 <= args.trim <= 40:
+        parser.error('--trim must be -40..40')
+    if not 20 <= args.stop_cm <= 150:
+        parser.error('--stop-cm must be 20..150')
+    def quit_on_signal(signum, frame):
+        # SSH closed (SIGHUP) or kill (SIGTERM): leave through the normal exit so the
+        # wheels get STOP. The ESP32 no longer stops on its own after 0.5 s of silence.
+        raise KeyboardInterrupt
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, quit_on_signal)
+    try:
+        run(args)
+    except (OSError, RuntimeError, ImportError) as exc:
+        raise SystemExit(f'Exploration stopped: {exc}') from exc
+    except (KeyboardInterrupt, EOFError):
+        print('Stopped by Ctrl+C. Wheels 0 0.', flush=True)
+
+
+if __name__ == '__main__':
+    main()
+
+
+======================================================================
+4. Raspberry Pi - lidar_avoid_ros2.py (robot body size, start-up push, ESP32 serial link)
+======================================================================
+
+#!/usr/bin/env python3
+"""Drive forward and avoid obstacles with the LiDAR (claude_avoid_r4). Default is preview.
+
+Uses the Pi's own scan filter (exploration_core.scan_view): chassis returns removed,
+scan rotated into robot axes (forward +x, left +y), measured body 11 cm ahead of the
+LiDAR, 33 cm behind, 30 cm wide, axle 25 cm behind, 39 cm pivot radius.
+
+Behaviour, every scan (10 Hz):
+  * path ahead clear      -> drive forward at --speed
+  * obstacle within slow  -> drive forward at the slow speed
+  * obstacle within stop  -> stop, pick the more open side, turn until the way is open
+  * turns are forward-only arcs by default (one wheel drives, the other stops), so no
+    reverse is needed; each scan checks the space the body will sweep in the next 20 deg
+  * no room to turn       -> wait (or back up, only with --allow-reverse)
+The chosen turn side is kept for a few seconds so it does not swing left-right-left.
+
+  python3 lidar_avoid_ros2.py                       preview: prints decisions, wheels off
+  python3 lidar_avoid_ros2.py --drive --speed N     drive (N from wheel_test.py)
+  python3 lidar_avoid_ros2.py --drive --speed 65 --kick 80
+        start each wheel with a short 80 push, then run at 65 (wheels that need 80
+        to start from standstill can often keep turning at 65 once moving)
+"""
+import argparse
+from contextlib import ExitStack
+import math
+from pathlib import Path
+import sys
+import time
+
+BUILD = 'claude_avoid_r4'
+MAX_SCAN_AGE_S = 0.35
+RESUME_EXTRA_M = 0.30      # after a turn, need this much more than the stop distance ahead
+MIN_TURN_S = 0.4
+MAX_TURN_S = 6.0           # one side tried this long without opening -> try the other side
+KEEP_SIDE_S = 6.0          # reuse the last turn side for this long
+REVERSE_S = 0.6
+REAR_CLEAR_M = 0.20        # gap needed behind the rear edge to reverse
+MAX_REVERSES = 2           # per obstacle, and only with --allow-reverse
+MAX_FAILED_TURNS = 4
+
+# Measured body (same numbers as exploration_core): metres from the LiDAR centre.
+# Measured 2026-11-29 from the LiDAR centre: 10 cm to the front, 32 cm to the back
+# (42 cm long), chassis 30.5 cm wide, 36.5 cm including the two drive wheels.
+BODY_FRONT, BODY_BACK, BODY_HALF = .10, .32, .1825
+AXLE_X = -.25              # drive-wheel axle 25 cm behind the LiDAR (from the Pi's r27 code)
+WHEEL_Y = .1675            # drive-wheel centres: just outside the 30.5 cm chassis
+SWEEP_MARGIN_M = .03
+FILTER_MARGIN_M = .025     # scan filter hides returns up to this far outside the body (own wheels, noise)
+
+
+def set_scan_filter_body(core):
+    """Make the Pi's scan filter (exploration_core) use the measured body, for this program only."""
+    core.FRONT = BODY_FRONT + FILTER_MARGIN_M
+    core.BACK = BODY_BACK + FILTER_MARGIN_M
+    core.HALF_WIDTH = BODY_HALF + FILTER_MARGIN_M
+SWEEP_LOOK_DEG = 20        # check this much of the coming turn on every scan
+
+
+def turn_is_clear(points, side, style, look_deg=SWEEP_LOOK_DEG):
+    """True if the body can rotate look_deg toward side without touching any scan point.
+
+    style 'arc'  : forward-only turn about the inner (stopped) wheel
+    style 'pivot': turn on the spot about the axle centre (needs a wheel in reverse)
+    The rotated body rectangle is checked every 5 degrees, with a 4 cm margin.
+    """
+    cx, cy = AXLE_X, (side * WHEEL_Y if style == 'arc' else 0.)
+    lo_x, hi_x = -BODY_BACK - SWEEP_MARGIN_M, BODY_FRONT + SWEEP_MARGIN_M
+    half = BODY_HALF + SWEEP_MARGIN_M
+    near = [(x - cx, y - cy) for x, y in points if math.hypot(x - cx, y - cy) < 0.75]
+    for step in range(1, look_deg // 5 + 1):
+        a = -math.radians(5 * step) * side          # undo the body rotation
+        c, s = math.cos(a), math.sin(a)
+        for dx, dy in near:
+            x = c * dx - s * dy + cx
+            y = s * dx + c * dy + cy
+            if lo_x <= x <= hi_x and -half <= y <= half:
+                return False
+    return True
+
+
+class Avoider:
+    """Pure decision logic: view in, (left, right, reason) out. No ROS or serial."""
+
+    def __init__(self, speed, turn_speed, slow_speed, stop_m, slow_m, style='arc', allow_reverse=False):
+        self.speed, self.turn_speed, self.slow_speed = speed, turn_speed, slow_speed
+        self.stop_m, self.slow_m = stop_m, slow_m
+        self.style, self.allow_reverse = style, allow_reverse
+        self.mode = 'DRIVE'          # DRIVE, TURN, REVERSE, WAIT
+        self.side = 0                # +1 left, -1 right
+        self.side_time = -math.inf
+        self.mode_start = 0.
+        self.failed = 0
+        self.reverses = 0
+
+    def can_turn(self, view, side):
+        return bool(view.turn_seen) and turn_is_clear(view.points, side, self.style)
+
+    def pick_side(self, view, now):
+        if self.side and now - self.side_time < KEEP_SIDE_S:
+            preferred = self.side
+        else:
+            try:
+                heading = view.open_turn(minimum_clearance=self.stop_m + RESUME_EXTRA_M)
+            except Exception:
+                heading = None
+            if heading is None or abs(heading) > math.radians(175):
+                left = view.corridor(math.radians(90))
+                right = view.corridor(math.radians(-90))
+                preferred = 1 if left >= right else -1
+            else:
+                preferred = 1 if heading > 0 else -1
+        if not self.can_turn(view, preferred) and self.can_turn(view, -preferred):
+            return -preferred
+        return preferred
+
+    def turn_cmd(self):
+        if self.style == 'arc':      # inner wheel stopped, outer wheel forward
+            return (0, self.turn_speed) if self.side > 0 else (self.turn_speed, 0)
+        return -self.side * self.turn_speed, self.side * self.turn_speed
+
+    def side_name(self):
+        return 'left' if self.side > 0 else 'right'
+
+    def step(self, view, now):
+        if view is None or not view.front_seen:
+            self.mode = 'DRIVE'
+            return 0, 0, 'WAIT: front scan incomplete'
+        front = view.front
+
+        if self.mode == 'REVERSE':
+            if now - self.mode_start < REVERSE_S and view.rear_seen and view.rear > REAR_CLEAR_M:
+                return -self.turn_speed, -self.turn_speed, 'REVERSE: making room to turn'
+            self.mode, self.mode_start = 'TURN', now
+            return 0, 0, 'REVERSE done'
+
+        if self.mode == 'TURN':
+            elapsed = now - self.mode_start
+            if front > self.stop_m + RESUME_EXTRA_M and elapsed >= MIN_TURN_S:
+                self.mode, self.failed, self.reverses = 'DRIVE', 0, 0
+                self.side_time = now
+                return 0, 0, f'TURN done: {front:.2f} m open ahead'
+            if not self.can_turn(view, self.side):
+                if self.can_turn(view, -self.side):
+                    self.side, self.side_time, self.mode_start = -self.side, now, now
+                    return 0, 0, f'TURN: {self.side_name()} side has room, switching'
+                return self.blocked(view, now, 'no room to turn either way')
+            if elapsed >= MAX_TURN_S:
+                self.failed += 1
+                if self.failed >= MAX_FAILED_TURNS:
+                    self.mode, self.mode_start = 'WAIT', now
+                    return 0, 0, 'WAIT: boxed in, move the obstacle or the robot'
+                self.side = -self.side
+                self.side_time, self.mode_start = now, now
+                return 0, 0, 'TURN: still blocked, trying the other side'
+            left, right = self.turn_cmd()
+            return left, right, f'TURN {self.side_name()}: front {front:.2f} m'
+
+        if self.mode == 'WAIT':
+            if front > self.stop_m + RESUME_EXTRA_M:
+                self.mode, self.failed, self.reverses = 'DRIVE', 0, 0
+            elif self.can_turn(view, 1) or self.can_turn(view, -1):
+                self.side = 1 if self.can_turn(view, 1) else -1
+                self.mode, self.mode_start, self.side_time = 'TURN', now, now
+                return 0, 0, f'WAIT over: room to turn {self.side_name()}'
+            else:
+                return 0, 0, f'WAIT: blocked, front {front:.2f} m'
+
+        # DRIVE
+        if front <= self.stop_m:
+            self.side = self.pick_side(view, now)
+            self.side_time = now
+            if self.can_turn(view, self.side):
+                self.mode, self.mode_start = 'TURN', now
+                return 0, 0, f'OBSTACLE {front:.2f} m: turning {self.side_name()}'
+            return self.blocked(view, now, 'obstacle ahead and no room to turn')
+        if front <= self.slow_m:
+            return self.slow_speed, self.slow_speed, f'SLOW: obstacle {front:.2f} m ahead'
+        return self.speed, self.speed, 'FORWARD: clear' if math.isinf(front) else f'FORWARD: clear to {front:.2f} m'
+
+    def blocked(self, view, now, why):
+        if (self.allow_reverse and self.reverses < MAX_REVERSES
+                and view.rear_seen and view.rear > REAR_CLEAR_M):
+            self.reverses += 1
+            self.mode, self.mode_start = 'REVERSE', now
+            return -self.turn_speed, -self.turn_speed, f'REVERSE: {why}'
+        self.mode, self.mode_start = 'WAIT', now
+        return 0, 0, f'WAIT: {why}'
+
+
+class Kick:
+    """Short start-up push for each wheel when it starts or changes direction."""
+
+    def __init__(self, power, seconds):
+        self.power, self.seconds = power, seconds
+        self.sign = [0, 0]
+        self.until = [0., 0.]
+
+    def apply(self, left, right, now):
+        out = []
+        for i, value in enumerate((left, right)):
+            sign = (value > 0) - (value < 0)
+            if sign and sign != self.sign[i]:
+                self.until[i] = now + self.seconds
+            self.sign[i] = sign
+            if sign and self.power and now < self.until[i]:
+                value = sign * max(abs(value), self.power)
+            out.append(value)
+        return out[0], out[1]
+
+
+def write_and_ack(port, command, timeout=.25):
+    """Send one command and wait for its exact 'OK <command>' reply.
+
+    Stale bytes (for example half a reply left by Ctrl+C) are dropped before
+    sending, and the older firmware's unsolicited 'STOP TIMEOUT' line is skipped.
+    """
+    port.reset_input_buffer()
+    packet = (command + '\n').encode()
+    expected = ('OK ' + command).encode()
+    if port.write(packet) != len(packet):
+        raise RuntimeError('incomplete ESP32 write')
+    deadline = time.monotonic() + timeout
+    buffer = b''
+    previous = port.timeout
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f'ESP32 acknowledgement timeout for {command!r}; received {buffer!r}')
+            port.timeout = min(.05, remaining)
+            buffer += port.readline()
+            while b'\n' in buffer:
+                line, _, buffer = buffer.partition(b'\n')
+                reply = line.strip()
+                if not reply or reply == b'STOP TIMEOUT':
+                    continue
+                if reply == expected:
+                    return
+                if reply.startswith((b'READY', b'INFO build=', b'ets ', b'rst:')):
+                    raise RuntimeError('ESP32 restarted during control: ' + repr(reply))
+                raise RuntimeError(f'ESP32 replied {reply!r} to {command!r}')
+    finally:
+        port.timeout = previous
+
+
+def safe_stop(port):
+    try:
+        write_and_ack(port, 'STOP')
+    except Exception:
+        try:
+            port.write(b'STOP\n')
+        except Exception:
+            pass
+
+
+def run(args):
+    import fcntl
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import LaserScan
+
+    mapping = Path.home() / 'robot_mapping'
+    sys.path.insert(0, str(mapping))
+    import exploration_core
+    from exploration_core import scan_view
+    set_scan_filter_body(exploration_core)
+
+    avoider = Avoider(args.speed, args.turn_speed, args.slow_speed, args.stop_cm / 100, args.slow_cm / 100,
+                      args.turn_style, args.allow_reverse)
+    kick = Kick(args.kick, args.kick_ms / 1000)
+    with ExitStack() as stack:
+        rclpy.init(args=[])
+        stack.callback(lambda: rclpy.shutdown() if rclpy.ok() else None)
+        node = rclpy.create_node('lidar_avoid')
+        stack.callback(node.destroy_node)
+        port = None
+        if args.drive:
+            from robot_explore import ESP32_PORT, open_esp32
+            lock = stack.enter_context((mapping / 'logs' / 'exploration.lock').open('a'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit('Another wheel controller is running. Stop it (or the app service) first.')
+            port = open_esp32(ESP32_PORT)
+            stack.callback(port.close)
+            stack.callback(safe_stop, port)
+            write_and_ack(port, '0 0 0 0')
+
+        mode = 'DRIVE' if args.drive else 'PREVIEW'
+        print(f'{mode} obstacle avoidance ({BUILD}): speed {args.speed}, turn {args.turn_speed}, '
+              f'slow {args.slow_speed}, start push {args.kick or "off"} for {args.kick_ms} ms, '
+              f'{args.turn_style} turns, reverse {"allowed" if args.allow_reverse else "off"}, '
+              f'stop at {args.stop_cm} cm / slow at {args.slow_cm} cm from the LiDAR. '
+              'Waiting for /scan. Ctrl+C to stop.', flush=True)
+        state = {'stamp': 0, 'valid': None, 'log': 0., 'reason': None, 'moving': False}
+
+        def on_scan(msg):
+            now = time.monotonic()
+            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            age = (node.get_clock().now().nanoseconds - stamp) / 1e9
+            if stamp <= state['stamp'] or not -0.10 <= age <= MAX_SCAN_AGE_S or msg.header.frame_id != 'laser':
+                left, right, reason = 0, 0, 'WAIT: no fresh scan in the laser frame'
+            else:
+                state['stamp'] = stamp
+                view = scan_view(msg, allow_front_no_return=True)
+                left, right, reason = avoider.step(view, now)
+                if view is not None and view.front_seen:
+                    state['valid'] = now
+            left, right = kick.apply(left, right, now)
+            if args.drive:
+                write_and_ack(port, f'{left} {right} 0 0')
+            state['moving'] = bool(left or right)
+            if reason != state['reason'] or now - state['log'] >= 1.0:
+                print(f'{mode} {reason} | wheels {left} {right}', flush=True)
+                state['log'], state['reason'] = now, reason
+
+        node.create_subscription(LaserScan, '/scan', on_scan, qos_profile_sensor_data)
+        try:
+            while rclpy.ok():
+                if (state['moving'] and state['valid'] is not None
+                        and time.monotonic() - state['valid'] > MAX_SCAN_AGE_S):
+                    if args.drive:
+                        safe_stop(port)
+                    state['moving'] = False
+                    print(f'{mode} scan stream interrupted | wheels 0 0', flush=True)
+                rclpy.spin_once(node, timeout_sec=.05)
+        except (KeyboardInterrupt, ExternalShutdownException):
+            pass
+    print('Stopped. Wheels 0 0.', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--drive', action='store_true', help='send wheel commands to the ESP32')
+    parser.add_argument('--speed', type=int, default=65, help='forward power (use the wheel_test.py number)')
+    parser.add_argument('--turn-speed', type=int, default=None, help='pivot power, default = --speed')
+    parser.add_argument('--slow-speed', type=int, default=None, help='power near obstacles, default = --speed')
+    parser.add_argument('--stop-cm', type=int, default=None,
+                        help='stop and turn at this distance from the LiDAR (front edge is 11 cm); '
+                             'default 45 for arc turns, 30 for pivot turns')
+    parser.add_argument('--slow-cm', type=int, default=None, help='slow down at this distance; default stop + 30')
+    parser.add_argument('--kick', type=int, default=0, help='start-up push power for each wheel, 0 = off')
+    parser.add_argument('--kick-ms', type=int, default=300, help='start-up push length in ms, 100..1000')
+    parser.add_argument('--turn-style', choices=('arc', 'pivot'), default='arc',
+                        help='arc: one wheel forward, no reverse needed (default); pivot: spin on the spot')
+    parser.add_argument('--allow-reverse', action='store_true',
+                        help='back up when there is no room to turn (needs working reverse)')
+    args = parser.parse_args()
+    if args.stop_cm is None:
+        args.stop_cm = 45 if args.turn_style == 'arc' else 30   # arc turns swing the front corner wider
+    if args.slow_cm is None:
+        args.slow_cm = args.stop_cm + 30
+    args.turn_speed = args.speed if args.turn_speed is None else args.turn_speed
+    args.slow_speed = args.speed if args.slow_speed is None else args.slow_speed
+    for name in ('speed', 'turn_speed', 'slow_speed'):
+        if not 20 <= getattr(args, name) <= 200:
+            parser.error(f'--{name.replace("_", "-")} must be 20..200')
+    if args.kick and not max(args.speed, args.turn_speed) <= args.kick <= 200:
+        parser.error('--kick must be 0, or between the highest speed and 200')
+    if not 100 <= args.kick_ms <= 1000:
+        parser.error('--kick-ms must be 100..1000')
+    if not 20 <= args.stop_cm < args.slow_cm <= 200:
+        parser.error('need 20 <= --stop-cm < --slow-cm <= 200')
+    try:
+        run(args)
+    except (OSError, RuntimeError, ImportError) as exc:
+        raise SystemExit(f'Avoidance stopped: {exc}') from exc
+
+
+if __name__ == '__main__':
+    main()
+
+
+======================================================================
+5. Raspberry Pi - app_explore_controller.py (mobile app Start/Stop -> explorer)
+======================================================================
+
+#!/usr/bin/env python3
+"""App controller for lidar_explore_ros2.py.
+
+The Firebase bridge connects to the local control socket (same protocol as before,
+app_control.ControlServer). App Start -> runs lidar_explore_ros2.py --drive --yes with
+the options in app_explore.json. App Stop -> Ctrl+C to that program (it sends STOP to the
+ESP32). When it prints DONE the job is reported as completed to the app.
+
+This process does not hold the ESP32 port while idle; only the explore program does.
+"""
+import argparse
+import json
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from app_control import ControlServer  # noqa: E402
+
+BUILD = 'claude_app_controller_r1'
+DEFAULTS = {
+    'speed': 65, 'kick': 70, 'turn_style': 'pivot', 'allow_reverse': True, 'stop_cm': 40,
+    'clean': False, 'mop': False, 'water': False, 'return_home': True, 'max_minutes': 15,
+    'wheel_map': '',
+}
+
+
+def load_options(path):
+    opts = dict(DEFAULTS)
+    try:
+        opts.update(json.loads(Path(path).read_text()))
+    except FileNotFoundError:
+        Path(path).write_text(json.dumps(DEFAULTS, indent=2) + '\n')
+    except (OSError, ValueError) as e:
+        print(f'Options file unreadable ({e}); using defaults', flush=True)
+    return opts
+
+
+def explore_command(opts, wheel_map):
+    cmd = [sys.executable, '-u', str(HERE / 'lidar_explore_ros2.py'), '--drive', '--yes',
+           '--speed', str(int(opts['speed'])), '--kick', str(int(opts['kick'])),
+           '--turn-style', str(opts['turn_style']), '--stop-cm', str(int(opts['stop_cm'])),
+           '--max-minutes', str(float(opts['max_minutes']))]
+    for key, flag in (('allow_reverse', '--allow-reverse'), ('clean', '--clean'), ('mop', '--mop'),
+                      ('water', '--water')):
+        if opts.get(key):
+            cmd.append(flag)
+    if not opts.get('return_home', True):
+        cmd.append('--no-return')
+    if wheel_map:
+        cmd += ['--wheel-map', wheel_map]
+    return cmd
+
+
+class Job:
+    """One run of the explore program."""
+
+    def __init__(self, cmd):
+        self.lines, self.last, self.done_msg, self.wheel_map = [], 'Starting', '', ''
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            line = line.rstrip()
+            print('explore | ' + line, flush=True)
+            if not line:
+                continue
+            self.last = line[:200]
+            if 'Wheel check done: --wheel-map ' in line:
+                self.wheel_map = line.split('--wheel-map ', 1)[1].split()[0].rstrip('.')
+            if line.startswith('>> DONE') or ' DONE: ' in line:
+                self.done_msg = line.replace('>> ', '').replace('DRIVE ', '')[:200]
+
+    def running(self):
+        return self.proc.poll() is None
+
+    def stop(self, why):
+        if self.running():
+            print(f'Stopping explore: {why}', flush=True)
+            self.proc.send_signal(signal.SIGINT)        # explore sends STOP to the ESP32 on exit
+            try:
+                self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+                send_esp32_stop()
+
+
+def send_esp32_stop():
+    """Last resort if the explore program had to be killed: STOP directly."""
+    try:
+        from robot_explore import ESP32_PORT, open_esp32
+        from lidar_avoid_ros2 import safe_stop
+        port = open_esp32(ESP32_PORT)
+        try:
+            safe_stop(port)
+        finally:
+            port.close()
+        print('ESP32 STOP sent by the app controller', flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f'WARNING: could not send STOP to the ESP32 ({e}); switch the robot off', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--app-socket', required=True)
+    parser.add_argument('--options', default=str(HERE / 'app_explore.json'))
+    args = parser.parse_args()
+
+    server = ControlServer(args.app_socket)
+    stopping = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stopping.set())
+    job = None
+    wheel_map = load_options(args.options).get('wheel_map', '')
+    print(f'App controller {BUILD}: options in {args.options}', flush=True)
+    print('APP CONTROL READY: ' + str(server.path), flush=True)
+
+    def start():
+        nonlocal job
+        opts = load_options(args.options)
+        cmd = explore_command(opts, wheel_map or opts.get('wheel_map', ''))
+        print('App Start -> ' + ' '.join(cmd[2:]), flush=True)
+        job = Job(cmd)
+
+    def stop(why):
+        if job is not None:
+            job.stop(why)
+
+    try:
+        while not stopping.is_set():
+            active = server.active_id is not None
+            if active and job is not None and not job.running():
+                if job.wheel_map:
+                    wheel_map = job.wheel_map
+                if job.done_msg:
+                    server.complete_after_confirmed_stop(job.done_msg)
+                else:
+                    server.abort_after_confirmed_stop('Explore stopped: ' + job.last)
+            running = job is not None and job.running()
+            phase = 'EXPLORE' if running else 'IDLE'
+            if running and job.last.startswith(('DRIVE STOP', 'DRIVE BACKUP', 'DRIVE ESCAPE', 'Waiting')):
+                phase = 'EXPLORE_BLOCKED'
+            server.step(start, stop, detail=(job.last if job else 'Waiting for an app Start command'),
+                        motion={'phase': phase}, duration_handler=lambda: True)
+            time.sleep(.1)
+    finally:
+        if job is not None:
+            job.stop('app controller exiting')
+        server.close()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+
+
+======================================================================
+6. Raspberry Pi - supervisor.py (boot: LiDAR, mapping, controller, Firebase bridge, map upload)
+======================================================================
+
+#!/usr/bin/env python3
+"""Launch the existing robot stack; only a fresh app command may request motion."""
+import argparse
+import logging
+from pathlib import Path
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+log = logging.getLogger('fyp-boot')
+
+
+def controller_command(bridge, mode, mapping=None):
+    if mode == 'explore':     # latest LiDAR explorer (lidar_explore_ros2.py) behind the app socket
+        return [sys.executable, '-u', str(mapping/'app_explore_controller.py'),
+                '--app-socket', str(bridge/'state/controller.sock')]
+    if mode not in ('autonomous', 'simple'):
+        raise ValueError('Unknown boot mode')
+    flags = ['--mapping-once', '--open-space'] if mode == 'autonomous' else ['--simple-map', '--route-distance', '0.5']
+    return ['/bin/bash', str(bridge/'start-app-controller.sh'), '--app-autostart', *flags]
+
+
+class Stack:
+    def __init__(self, bridge, mapping, mode):
+        self.bridge, self.mapping, self.mode = bridge, mapping, mode
+        self.boot = Path(__file__).resolve().parent
+        self.children = {}
+        self.readers = []
+        self.stopping = threading.Event()
+        self.controller_ready = threading.Event()
+        self.environment = os.environ.copy()
+        self.environment.update(ROS_DOMAIN_ID='42', ROS_LOCALHOST_ONLY='0', PYTHONUNBUFFERED='1',
+                                ROBOT_CONTROL_SOCKET=str(bridge/'state/controller.sock'))
+
+    def start(self, name, command):
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1,
+                                   start_new_session=True, env=self.environment)
+        self.children[name] = process
+        def read_output():
+            for line in process.stdout:
+                log.info('%s | %s', name, line.rstrip())
+                if name == 'controller' and 'APP CONTROL READY:' in line:
+                    self.controller_ready.set()
+            process.stdout.close()
+        reader = threading.Thread(target=read_output, daemon=True)
+        reader.start()
+        self.readers.append(reader)
+        return process
+
+    def check(self, except_name=None):
+        if self.stopping.is_set():
+            raise InterruptedError('Service stopping')
+        for name, process in self.children.items():
+            if name != except_name and process.poll() is not None:
+                raise RuntimeError(name+' exited; restart the complete stopped stack, never resume the job')
+
+    def readiness(self, phase, seconds):
+        name = 'readiness'
+        process = self.start(name, [sys.executable, str(self.boot/'wait_ros.py'), phase, '--timeout', str(seconds)])
+        deadline = time.monotonic()+seconds+5.
+        while process.poll() is None:
+            self.check(except_name=name)
+            if time.monotonic() >= deadline:
+                raise RuntimeError('ROS readiness process timed out')
+            self.stopping.wait(.1)
+        if process.returncode != 0:
+            raise RuntimeError('ROS '+phase+' readiness failed; no app movement enabled')
+        del self.children[name]
+
+    def run(self):
+        self.start('lidar', ['/bin/bash', str(self.mapping/'start-lidar.sh')])
+        self.readiness('lidar', 40.)
+        self.start('mapping', ['/bin/bash', str(self.mapping/'start-mapping.sh')])
+        self.readiness('motion', 90.)
+        self.start('controller', controller_command(self.bridge, self.mode, self.mapping))
+        deadline = time.monotonic()+40.
+        while not self.controller_ready.is_set():
+            self.check()
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Controller never reached APP CONTROL READY')
+            self.stopping.wait(.1)
+        self.check()
+        self.start('bridge', ['/bin/bash', str(self.bridge/'start-app-bridge.sh'),
+                              '--control-socket', str(self.bridge/'state/controller.sock')])
+        self.start('map-uploader', ['/bin/bash', str(self.bridge/'start-app-map.sh')])
+        log.info('Stack started. Wheels remain stopped until a fresh app Start; no terminal prompt.')
+        while not self.stopping.wait(.2):
+            self.check()
+
+    def close(self):
+        # Signal only process groups created by this supervisor; systemd's
+        # control-group policy also catches detached mapping descendants.
+        for process in reversed(list(self.children.values())):
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    pass
+        deadline = time.monotonic()+30.
+        while time.monotonic() < deadline and any(p.poll() is None for p in self.children.values()):
+            time.sleep(.1)
+        for process in self.children.values():
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bridge-dir', type=Path, default=Path.home()/'robot-pi-ubuntu')
+    parser.add_argument('--mapping-dir', type=Path, default=Path.home()/'robot_mapping')
+    parser.add_argument('--mode', choices=('explore', 'autonomous', 'simple'), default='explore')
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    stack = Stack(args.bridge_dir.resolve(), args.mapping_dir.resolve(), args.mode)
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, lambda *_: stack.stopping.set())
+    try:
+        stack.run()
+        return 0
+    except InterruptedError:
+        return 0
+    except Exception as error:
+        log.error('Stack stopped: %s', error)
+        return 1
+    finally:
+        stack.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+
+
+======================================================================
+7. Raspberry Pi - start-robot.sh (one-command start)
+======================================================================
+
+#!/usr/bin/env bash
+# ONE command: LiDAR + mapping (SLAM + RF2O) + app controller + Firebase bridge + map upload.
+# Then press Start / Stop in the phone app. Ctrl+C here stops everything.
+set -eo pipefail
+if systemctl is-active --quiet fyp-robot.service; then
+  echo "The boot service fyp-robot.service is already running the robot stack."
+  echo "Use the app now, or stop it first:  sudo systemctl stop fyp-robot.service"
+  exit 1
+fi
+if pgrep -f "rplidar_node|slam_toolbox|rf2o_laser_odometry" >/dev/null; then
+  echo "LiDAR/mapping programs are already running (old terminals?). Stop them first:"
+  pgrep -af "rplidar_node|slam_toolbox|rf2o_laser_odometry"
+  exit 1
+fi
+if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
+  echo "WARNING: the Pi clock is not synced (RViz/SLAM need the right time). Fix: sudo timedatectl set-ntp true"
+fi
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1
+exec python3 "$HOME/robot-pi-ubuntu/app_boot/supervisor.py" \
+  --bridge-dir "$HOME/robot-pi-ubuntu" --mapping-dir "$HOME/robot_mapping" --mode explore
+
+
+======================================================================
+8. Raspberry Pi - app_explore.json (run settings used by the app)
+======================================================================
+
+{
+  "speed": 65,
+  "kick": 70,
+  "turn_style": "pivot",
+  "allow_reverse": true,
+  "stop_cm": 40,
+  "clean": false,
+  "mop": true,
+  "water": true,
+  "return_home": true,
+  "max_minutes": 15,
+  "wheel_map": ""
+}
+
+
+======================================================================
+9. Raspberry Pi - scan_check.py (LiDAR / body-size check tool)
+======================================================================
+
+#!/usr/bin/env python3
+"""What does the LiDAR see right around the robot? (no wheels, read-only)
+
+Prints the scan points closest to the robot (after the Pi's chassis filter) and
+whether each kind of turn has room. Points 1-10 cm outside the body outline that
+stay there when nothing is near the robot are parts of the robot itself
+(wheels, mop pads, cables, a wider chassis than the filter assumes).
+
+  python3 ~/robot_mapping/scan_check.py
+"""
+import math
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path.home() / 'robot_mapping'))
+
+
+def report(view, motion_clear, FRONT, BACK, HALF_WIDTH):
+    if view is None:
+        print('scan_view could not read this scan')
+        return
+    pts = sorted(view.points, key=lambda p: math.hypot(*p))
+    print(f'Body used by the checks: front {FRONT * 100:.1f} cm, back {BACK * 100:.1f} cm, '
+          f'width {2 * HALF_WIDTH * 100:.1f} cm incl. wheels (from the LiDAR centre).')
+    print(f'Front distance ahead (LiDAR to nearest point in the body lane): {view.front:.2f} m')
+    print('Closest 15 points (x forward, y left, cm from the LiDAR) and gap to the body outline:')
+    for x, y in pts[:15]:
+        dx = max(-BACK - x, 0, x - FRONT)
+        dy = max(abs(y) - HALF_WIDTH, 0)
+        gap = math.hypot(dx, dy)
+        side = 'front' if x > FRONT else 'rear' if x < -BACK else ('left' if y > 0 else 'right')
+        flag = '  <-- touching the outline: robot part?' if gap < .06 else ''
+        print(f'  x {x * 100:6.1f}  y {y * 100:6.1f}   {gap * 100:5.1f} cm off the {side} side{flag}')
+    for name, cmd in (('arc left  (right wheel only)', (0, 65)), ('arc right (left wheel only)', (65, 0)),
+                      ('pivot left ', (-65, 65)), ('pivot right', (65, -65))):
+        print(f'  room for {name}: {"yes" if motion_clear(view.points, *cmd) else "NO"}')
+
+
+def main():
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import LaserScan
+    import exploration_core
+    from exploration_core import scan_view
+    from lidar_avoid_ros2 import set_scan_filter_body
+    from lidar_explore_ros2 import motion_clear, FRONT, BACK, HALF_WIDTH
+    set_scan_filter_body(exploration_core)
+
+    rclpy.init(args=[])
+    node = rclpy.create_node('scan_check')
+    got = []
+    node.create_subscription(LaserScan, '/scan', got.append, qos_profile_sensor_data)
+    deadline = time.monotonic() + 10
+    while not got and time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=.2)
+    if not got:
+        sys.exit('No /scan within 10 s. Is the LiDAR running?')
+    report(scan_view(got[-1], allow_front_no_return=True), motion_clear, FRONT, BACK, HALF_WIDTH)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+
